@@ -124,7 +124,8 @@ impl AndroidSessionManager {
 
     pub fn disconnect(&self, reason: &str) {
         self.generation.fetch_add(1, Ordering::AcqRel);
-        if self.connected.load(Ordering::Acquire) {
+        let was_connected = self.connected.swap(false, Ordering::AcqRel);
+        if was_connected {
             let (lock, cv) = &*self.queues;
             let mut q = lock.lock();
             q.control.push_back(OutboundItem::Goodbye {
@@ -134,7 +135,18 @@ impl AndroidSessionManager {
             cv.notify_all();
         }
         self.stop_flag.lock().store(true, Ordering::Release);
-        self.connected.store(false, Ordering::Release);
+        if was_connected && reason != "starting new connection" {
+            let mut eq = self.events.lock();
+            if eq.len() >= MAX_EVENTS {
+                eq.pop_front();
+            }
+            eq.push_back(NativeEvent::State {
+                state: "disconnected".to_string(),
+                host_name: String::new(),
+                transport: String::new(),
+                session_id: String::new(),
+            });
+        }
     }
 
     pub fn start_connect(

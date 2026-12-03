@@ -104,6 +104,32 @@ object UpdateManager {
         return Result.failure(lastErr ?: IllegalStateException("Update check timed out"))
     }
 
+    /**
+     * Deletes any downloaded CamSpeak APK update files left in app storage so repeated updates
+     * never accumulate clutter on the user's phone.
+     */
+    fun cleanupOldUpdates(context: Context, keepFileName: String? = null) {
+        val dirs = listOfNotNull(
+            context.getExternalFilesDir(null)?.let { File(it, "updates") },
+            File(context.cacheDir, "updates"),
+        )
+        for (dir in dirs) {
+            if (!dir.exists() || !dir.isDirectory) continue
+            dir.listFiles()?.forEach { file ->
+                if (file.isFile &&
+                    file.name.startsWith("CamSpeak-Android-") &&
+                    file.name.endsWith(".apk", ignoreCase = true) &&
+                    file.name != keepFileName
+                ) {
+                    try {
+                        file.delete()
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+        }
+    }
+
     fun downloadAndPromptInstall(context: Context, info: UpdateInfo): Result<String> {
         if (!info.downloadUrl.startsWith("https://")) {
             return Result.failure(SecurityException("Only HTTPS update downloads are allowed"))
@@ -112,6 +138,9 @@ object UpdateManager {
         if (expected.length != 64 || !expected.all { it in '0'..'9' || it in 'a'..'f' }) {
             return Result.failure(SecurityException("Manifest missing valid SHA-256 digest"))
         }
+
+        // Remove older APKs before downloading the new release so at most one APK exists during install.
+        cleanupOldUpdates(context)
 
         val dir = File(context.getExternalFilesDir(null) ?: context.cacheDir, "updates").apply {
             mkdirs()

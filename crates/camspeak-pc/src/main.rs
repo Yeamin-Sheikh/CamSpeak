@@ -187,6 +187,13 @@ fn main() {
         None
     };
 
+    // Delete any leftover CamSpeak-Setup-*.exe files in %TEMP% shortly after launch
+    // (short delay ensures an installer that just spawned this app has already exited).
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        updater::cleanup_stale_installers(None);
+    });
+
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

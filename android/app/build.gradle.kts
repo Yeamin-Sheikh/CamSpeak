@@ -28,8 +28,8 @@ android {
     applicationId = "com.camspeak.app"
     minSdk = 26
     targetSdk = 35
-    versionCode = 6
-    versionName = "1.0.5"
+    versionCode = 7
+    versionName = "1.0.6"
     ndk {
       // Universal ABI coverage: modern 64-bit phones, older 32-bit ARM phones, and emulators/x86_64 tablets.
       abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")

@@ -121,6 +121,7 @@ class MainActivity : ComponentActivity() {
     private var audioCapturer: AudioCapturer? = null
     private var orientationListener: OrientationEventListener? = null
     private var pendingAutoConnect: Boolean = false
+    private var lastHandledNotifStopSeq: Long = 0L
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -166,6 +167,13 @@ class MainActivity : ComponentActivity() {
         activeFps = prefs.getInt("video_fps", 30)
         activeBitrateKbps = if (activeWidth >= 1920) 6500 else 4500
 
+        // Clean up any older downloaded update APKs left from prior in-app upgrades.
+        UpdateManager.cleanupOldUpdates(this)
+        lastHandledNotifStopSeq = StreamForegroundService.stoppedFromNotificationSeq
+        StreamForegroundService.onStoppedFromNotification = {
+            syncStoppedFromNotification()
+        }
+
         setupOrientationSensor()
         handleLaunchIntent(intent)
         checkOrRequestPermissions()
@@ -175,6 +183,18 @@ class MainActivity : ComponentActivity() {
                 CamSpeakPhoneScreen()
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (StreamForegroundService.stoppedFromNotificationSeq != lastHandledNotifStopSeq) {
+            syncStoppedFromNotification()
+        }
+    }
+
+    private fun syncStoppedFromNotification() {
+        lastHandledNotifStopSeq = StreamForegroundService.stoppedFromNotificationSeq
+        stopStreamConnection("Stopped from notification", manual = true, stopFgs = false)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -187,6 +207,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        StreamForegroundService.onStoppedFromNotification = null
         orientationListener?.disable()
         stopStreamConnection("App closed", manual = false)
         cameraEncoder?.stop()
@@ -731,12 +752,25 @@ class MainActivity : ComponentActivity() {
         val scroll = rememberScrollState()
         var overflowOpen by remember { mutableStateOf(false) }
 
-        // Poll structured Rust JNI events smoothly on main UI loop.
+        // Poll structured Rust JNI events and notification stop state smoothly on main UI loop.
         LaunchedEffect(Unit) {
             while (true) {
+                if (StreamForegroundService.stoppedFromNotificationSeq != lastHandledNotifStopSeq) {
+                    syncStoppedFromNotification()
+                }
                 while (true) {
                     val ev = CamSpeakNative.nativePollEvent() ?: break
                     handleNativeEventJson(ev)
+                }
+                // Defensive reconciliation: if native transport is closed while UI still shows streaming,
+                // snap the button back from Disconnect to Start stream immediately.
+                if (connectionState == "streaming" && !CamSpeakNative.nativeIsConnected()) {
+                    cameraEncoder?.setStreamingActive(false)
+                    connectionState = "disconnected"
+                    connectedHostName = ""
+                    activeTransport = ""
+                    rttMs = 0
+                    bitrateKbps = 0
                 }
                 delay(80)
             }
@@ -922,12 +956,13 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                // Focal Live Viewfinder Card (adapts cleanly between 9:16 vertical and 16:9 horizontal)
+                // Focal Live Viewfinder Card (full-width true 9:16 in vertical mode and 16:9 in horizontal mode
+                // with zero left/right pillarbox cropping, recomputing the TextureView matrix on every layout resize)
                 val isPortraitOutput = (rotationDeg == 90 || rotationDeg == 270)
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(if (isPortraitOutput) 340.dp else 212.dp)
+                        .aspectRatio(if (isPortraitOutput) 9f / 16f else 16f / 9f)
                         .clip(RoundedCornerShape(8.dp))
                         .background(Color(0xFF101418))
                         .border(1.dp, colors.outline, RoundedCornerShape(8.dp))
@@ -936,16 +971,15 @@ class MainActivity : ComponentActivity() {
                 ) {
                     if (hasPermissions) {
                         AndroidView(
-                            modifier = if (isPortraitOutput) {
-                                Modifier
-                                    .fillMaxHeight()
-                                    .aspectRatio(9f / 16f)
-                            } else {
-                                Modifier.fillMaxSize()
-                            },
+                            modifier = Modifier.fillMaxSize(),
                             factory = { ctx ->
                                 TextureView(ctx).apply {
                                     val textureView = this
+                                    addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
+                                        if (v.width > 0 && v.height > 0) {
+                                            updatePreviewTransform(textureView, v.width, v.height)
+                                        }
+                                    }
                                     surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                                         override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
                                             cameraEncoder?.setPreviewTexture(st)

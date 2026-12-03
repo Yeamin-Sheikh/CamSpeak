@@ -8,7 +8,9 @@ import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
 import com.camspeak.app.MainActivity
 import com.camspeak.app.R
@@ -26,6 +28,10 @@ class StreamForegroundService : Service() {
         const val EXTRA_STATUS = "status_text"
         @Volatile
         var isRunning: Boolean = false
+        @Volatile
+        var stoppedFromNotificationSeq: Long = 0L
+        @Volatile
+        var onStoppedFromNotification: (() -> Unit)? = null
     }
 
     private var wakeLock: PowerManager.WakeLock? = null
@@ -47,6 +53,10 @@ class StreamForegroundService : Service() {
 
         if (intent?.action == ACTION_STOP) {
             CamSpeakNative.nativeDisconnect("Stopped from notification")
+            stoppedFromNotificationSeq += 1L
+            Handler(Looper.getMainLooper()).post {
+                onStoppedFromNotification?.invoke()
+            }
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
             return START_NOT_STICKY

@@ -130,10 +130,32 @@ pub fn check_for_updates(manifest_url: &str) -> Result<UpdateCheckResult> {
     })
 }
 
+/// Deletes leftover `CamSpeak-Setup-*.exe` installer files from `%TEMP%` so repeated
+/// updates never leave stale installers cluttering disk.
+pub fn cleanup_stale_installers(keep_filename: Option<&str>) {
+    let dir = std::env::temp_dir();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.starts_with("CamSpeak-Setup-")
+            && name_str.ends_with(".exe")
+            && keep_filename != Some(name_str.as_ref())
+        {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// Downloads the Windows installer from Cloudflare, verifies its SHA-256 digest, and launches it.
 pub fn download_and_launch_update(manifest_url: &str) -> Result<String> {
     let check = check_for_updates(manifest_url)?;
     validate_https_url(&check.download_url)?;
+
+    // Clear any previous installer files in %TEMP% before saving the new one.
+    cleanup_stale_installers(None);
 
     let expected_sha = check.sha256.trim().to_lowercase();
     if expected_sha.len() != 64 || !expected_sha.chars().all(|c| c.is_ascii_hexdigit()) {
