@@ -47,49 +47,61 @@ object UpdateManager {
     }
 
     fun checkForUpdate(): Result<UpdateInfo> {
-        return try {
-            val conn = (URL(MANIFEST_URL).openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = 7000
-                readTimeout = 10000
-                setRequestProperty("User-Agent", "CamSpeak-Android/${BuildConfig.VERSION_NAME}")
-            }
-            val code = conn.responseCode
-            if (code !in 200..299) {
-                return Result.failure(IllegalStateException("Cloudflare returned HTTP $code"))
-            }
-            val body = conn.inputStream.bufferedReader().use { it.readText() }
-            conn.disconnect()
+        var lastErr: Exception? = null
+        // Retry once cleanly to handle transient IPv6-to-IPv4 DNS fallback or Wi-Fi streaming contention.
+        for (attempt in 1..2) {
+            try {
+                val conn = (URL(MANIFEST_URL).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 15000
+                    readTimeout = 15000
+                    setRequestProperty("User-Agent", "CamSpeak-Android/${BuildConfig.VERSION_NAME}")
+                }
+                val code = conn.responseCode
+                if (code !in 200..299) {
+                    conn.disconnect()
+                    return Result.failure(IllegalStateException("Cloudflare returned HTTP $code"))
+                }
+                val body = conn.inputStream.bufferedReader().use { it.readText() }
+                conn.disconnect()
 
-            val json = JSONObject(body)
-            val latest = json.optString("version", "").ifBlank {
-                return Result.failure(IllegalStateException("Manifest missing version field"))
-            }
-            val notes = json.optString("notes", "")
-            val androidObj = json.optJSONObject("android")
-                ?: return Result.failure(IllegalStateException("Manifest missing android release entry"))
-            val dlUrl = androidObj.optString("url", "")
-            val sha = androidObj.optString("sha256", "").lowercase()
-            val size = androidObj.optLong("size_bytes", 0L)
+                val json = JSONObject(body)
+                val latest = json.optString("version", "").ifBlank {
+                    return Result.failure(IllegalStateException("Manifest missing version field"))
+                }
+                val notes = json.optString("notes", "")
+                val androidObj = json.optJSONObject("android")
+                    ?: return Result.failure(IllegalStateException("Manifest missing android release entry"))
+                val dlUrl = androidObj.optString("url", "")
+                val sha = androidObj.optString("sha256", "").lowercase()
+                val size = androidObj.optLong("size_bytes", 0L)
 
-            if (!dlUrl.startsWith("https://")) {
-                return Result.failure(SecurityException("Blocked non-HTTPS update download URL"))
-            }
+                if (!dlUrl.startsWith("https://")) {
+                    return Result.failure(SecurityException("Blocked non-HTTPS update download URL"))
+                }
 
-            Result.success(
-                UpdateInfo(
-                    currentVersion = BuildConfig.VERSION_NAME,
-                    latestVersion = latest,
-                    updateAvailable = isNewerVersion(latest, BuildConfig.VERSION_NAME),
-                    notes = notes,
-                    downloadUrl = dlUrl,
-                    sha256 = sha,
-                    sizeBytes = size,
+                return Result.success(
+                    UpdateInfo(
+                        currentVersion = BuildConfig.VERSION_NAME,
+                        latestVersion = latest,
+                        updateAvailable = isNewerVersion(latest, BuildConfig.VERSION_NAME),
+                        notes = notes,
+                        downloadUrl = dlUrl,
+                        sha256 = sha,
+                        sizeBytes = size,
+                    )
                 )
-            )
-        } catch (e: Exception) {
-            Result.failure(e)
+            } catch (e: Exception) {
+                lastErr = e
+                if (attempt == 1) {
+                    try {
+                        Thread.sleep(800)
+                    } catch (_: InterruptedException) {
+                    }
+                }
+            }
         }
+        return Result.failure(lastErr ?: IllegalStateException("Update check timed out"))
     }
 
     fun downloadAndPromptInstall(context: Context, info: UpdateInfo): Result<String> {

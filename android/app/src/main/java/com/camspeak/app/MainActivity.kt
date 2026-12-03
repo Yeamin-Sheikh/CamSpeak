@@ -922,19 +922,27 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                // Focal Live Viewfinder Card
+                // Focal Live Viewfinder Card (adapts cleanly between 9:16 vertical and 16:9 horizontal)
+                val isPortraitOutput = (rotationDeg == 90 || rotationDeg == 270)
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(232.dp)
+                        .height(if (isPortraitOutput) 340.dp else 212.dp)
                         .clip(RoundedCornerShape(8.dp))
                         .background(Color(0xFF101418))
                         .border(1.dp, colors.outline, RoundedCornerShape(8.dp))
                         .clickable { cameraEncoder?.triggerAutofocus() },
+                    contentAlignment = Alignment.Center,
                 ) {
                     if (hasPermissions) {
                         AndroidView(
-                            modifier = Modifier.fillMaxSize(),
+                            modifier = if (isPortraitOutput) {
+                                Modifier
+                                    .fillMaxHeight()
+                                    .aspectRatio(9f / 16f)
+                            } else {
+                                Modifier.fillMaxSize()
+                            },
                             factory = { ctx ->
                                 TextureView(ctx).apply {
                                     val textureView = this
@@ -952,6 +960,11 @@ class MainActivity : ComponentActivity() {
                                         }
                                         override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
                                     }
+                                }
+                            },
+                            update = { tv ->
+                                if (tv.width > 0 && tv.height > 0) {
+                                    updatePreviewTransform(tv, tv.width, tv.height)
                                 }
                             },
                         )

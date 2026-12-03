@@ -555,8 +555,15 @@
 
   $("btn-more-updates").addEventListener("click", async () => {
     camMoreMenu.hidePopover();
-    if (!settingsDialog.open) settingsDialog.showModal();
-    await runUpdateCheck();
+    showToast("Checking Cloudflare for updates...");
+    const res = await postAction({ action: "check_updates" }, true);
+    if (res.message) {
+      showToast(res.message);
+    }
+    // Only open Settings if a newer update is actually ready to download and install.
+    if (res.ok && res.message && res.message.toLowerCase().includes("available")) {
+      if (!settingsDialog.open) settingsDialog.showModal();
+    }
   });
 
   $("btn-reconnect").addEventListener("click", () => {
