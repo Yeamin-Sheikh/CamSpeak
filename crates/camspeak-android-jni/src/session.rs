@@ -81,19 +81,21 @@ struct OutboundQueues {
 }
 
 pub struct AndroidSessionManager {
-    stop_flag: Arc<AtomicBool>,
+    /// Holds the active session's dedicated stop flag so a superseded session thread can never
+    /// observe or interfere with a newer session's stop state during rapid reconnects.
+    stop_flag: Mutex<Arc<AtomicBool>>,
     connected: Arc<AtomicBool>,
     queues: Arc<(Mutex<OutboundQueues>, Condvar)>,
     events: Arc<Mutex<VecDeque<NativeEvent>>>,
     frames_sent: Arc<AtomicU64>,
     frames_dropped: Arc<AtomicU64>,
-    generation: AtomicU64,
+    generation: Arc<AtomicU64>,
 }
 
 impl AndroidSessionManager {
     pub fn new() -> Self {
         Self {
-            stop_flag: Arc::new(AtomicBool::new(true)),
+            stop_flag: Mutex::new(Arc::new(AtomicBool::new(true))),
             connected: Arc::new(AtomicBool::new(false)),
             queues: Arc::new((
                 Mutex::new(OutboundQueues {
@@ -107,7 +109,7 @@ impl AndroidSessionManager {
             events: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_EVENTS))),
             frames_sent: Arc::new(AtomicU64::new(0)),
             frames_dropped: Arc::new(AtomicU64::new(0)),
-            generation: AtomicU64::new(0),
+            generation: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -131,7 +133,7 @@ impl AndroidSessionManager {
             q.closed = true;
             cv.notify_all();
         }
-        self.stop_flag.store(true, Ordering::Release);
+        self.stop_flag.lock().store(true, Ordering::Release);
         self.connected.store(false, Ordering::Release);
     }
 
@@ -147,7 +149,8 @@ impl AndroidSessionManager {
     ) {
         self.disconnect("starting new connection");
         let my_gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
-        self.stop_flag.store(false, Ordering::Release);
+        let session_stop = Arc::new(AtomicBool::new(false));
+        *self.stop_flag.lock() = session_stop.clone();
         self.frames_sent.store(0, Ordering::Release);
         self.frames_dropped.store(0, Ordering::Release);
 
@@ -161,12 +164,13 @@ impl AndroidSessionManager {
             cv.notify_all();
         }
 
-        let stop = self.stop_flag.clone();
+        let stop = session_stop;
         let connected = self.connected.clone();
         let queues = self.queues.clone();
         let events = self.events.clone();
         let frames_sent = self.frames_sent.clone();
         let frames_dropped = self.frames_dropped.clone();
+        let generation = self.generation.clone();
 
         std::thread::Builder::new()
             .name(format!("camspeak-session-{my_gen}"))
@@ -202,25 +206,29 @@ impl AndroidSessionManager {
                     frames_dropped.clone(),
                 );
 
-                connected.store(false, Ordering::Release);
-                {
-                    let (lock, cv) = &*queues;
-                    lock.lock().closed = true;
-                    cv.notify_all();
-                }
-
-                if let Err(err) = res {
-                    if !stop.load(Ordering::Acquire) {
-                        push(NativeEvent::Error { error: err });
+                // Only tear down shared queues and emit "disconnected" if no newer generation
+                // has already superseded this session (prevents stale threads from killing Reconnect).
+                if generation.load(Ordering::Acquire) == my_gen {
+                    connected.store(false, Ordering::Release);
+                    {
+                        let (lock, cv) = &*queues;
+                        lock.lock().closed = true;
+                        cv.notify_all();
                     }
-                }
 
-                push(NativeEvent::State {
-                    state: "disconnected".to_string(),
-                    host_name: String::new(),
-                    transport: String::new(),
-                    session_id: String::new(),
-                });
+                    if let Err(err) = res {
+                        if !stop.load(Ordering::Acquire) {
+                            push(NativeEvent::Error { error: err });
+                        }
+                    }
+
+                    push(NativeEvent::State {
+                        state: "disconnected".to_string(),
+                        host_name: String::new(),
+                        transport: String::new(),
+                        session_id: String::new(),
+                    });
+                }
             })
             .ok();
     }

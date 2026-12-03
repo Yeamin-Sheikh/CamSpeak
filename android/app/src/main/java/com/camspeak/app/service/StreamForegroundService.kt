@@ -24,34 +24,32 @@ class StreamForegroundService : Service() {
         const val NOTIF_ID = 4782
         const val ACTION_STOP = "com.camspeak.app.ACTION_STOP"
         const val EXTRA_STATUS = "status_text"
+        @Volatile
+        var isRunning: Boolean = false
     }
 
     private var wakeLock: PowerManager.WakeLock? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
-            CamSpeakNative.nativeDisconnect("Stopped from notification")
-            stopSelf()
-            return START_NOT_STICKY
-        }
+    override fun onCreate() {
+        super.onCreate()
+        isRunning = true
+        // Promote immediately in onCreate so Android 12+ never raises
+        // ForegroundServiceDidNotStartInTimeException even if stopService arrives rapidly.
+        promoteToForeground("Encrypted camera and microphone stream active")
+    }
 
-        ensureChannel()
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val statusText = intent?.getStringExtra(EXTRA_STATUS)
             ?: "Encrypted camera and microphone stream active"
-        val notif = buildNotification(statusText)
+        promoteToForeground(statusText)
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA or
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-            } else {
-                0
-            }
-            startForeground(NOTIF_ID, notif, fgsType)
-        } else {
-            startForeground(NOTIF_ID, notif)
+        if (intent?.action == ACTION_STOP) {
+            CamSpeakNative.nativeDisconnect("Stopped from notification")
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return START_NOT_STICKY
         }
 
         if (wakeLock == null) {
@@ -64,7 +62,24 @@ class StreamForegroundService : Service() {
         return START_STICKY
     }
 
+    private fun promoteToForeground(statusText: String) {
+        ensureChannel()
+        val notif = buildNotification(statusText)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA or
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            } else {
+                0
+            }
+            startForeground(NOTIF_ID, notif, fgsType)
+        } else {
+            startForeground(NOTIF_ID, notif)
+        }
+    }
+
     override fun onDestroy() {
+        isRunning = false
         try {
             if (wakeLock?.isHeld == true) wakeLock?.release()
         } catch (_: Exception) {

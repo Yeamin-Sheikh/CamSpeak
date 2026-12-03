@@ -429,7 +429,15 @@ class MainActivity : ComponentActivity() {
 
         val fgs = Intent(this, StreamForegroundService::class.java)
             .putExtra(StreamForegroundService.EXTRA_STATUS, "Streaming to $targetHost:$port ($effectiveMode)")
-        ContextCompat.startForegroundService(this, fgs)
+        try {
+            if (StreamForegroundService.isRunning) {
+                startService(fgs)
+            } else {
+                ContextCompat.startForegroundService(this, fgs)
+            }
+        } catch (_: Exception) {
+            // Do not crash streaming if OEM power manager temporarily blocks background FGS start.
+        }
 
         val deviceName = "${Build.MANUFACTURER} ${Build.MODEL}".trim()
         CamSpeakNative.nativeConnect(
@@ -443,7 +451,7 @@ class MainActivity : ComponentActivity() {
         )
     }
 
-    private fun stopStreamConnection(reason: String, manual: Boolean) {
+    private fun stopStreamConnection(reason: String, manual: Boolean, stopFgs: Boolean = true) {
         if (manual) {
             userManuallyDisconnected = true
         }
@@ -454,7 +462,9 @@ class MainActivity : ComponentActivity() {
         activeTransport = ""
         rttMs = 0
         bitrateKbps = 0
-        stopService(Intent(this, StreamForegroundService::class.java))
+        if (stopFgs && StreamForegroundService.isRunning) {
+            stopService(Intent(this, StreamForegroundService::class.java))
+        }
     }
 
     /**
@@ -462,7 +472,7 @@ class MainActivity : ComponentActivity() {
      * and establishes a fresh X25519 encrypted stream so any hiccup clears in one tap.
      */
     private fun reconnectStream() {
-        stopStreamConnection("Refreshing connection", manual = false)
+        stopStreamConnection("Refreshing connection", manual = false, stopFgs = false)
         diagnostic = null
         startCameraPipeline()
         audioCapturer?.stop()
@@ -499,7 +509,7 @@ class MainActivity : ComponentActivity() {
                     activeTransport = obj.optString("transport", "")
                     val isLive = st == "streaming"
                     cameraEncoder?.setStreamingActive(isLive)
-                    if (!isLive && st == "disconnected") {
+                    if (!isLive && st == "disconnected" && StreamForegroundService.isRunning) {
                         stopService(Intent(this, StreamForegroundService::class.java))
                     }
                 }
