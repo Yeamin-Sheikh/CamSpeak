@@ -3,7 +3,7 @@
 ; and Android ADB binaries for zero-config USB + Wi-Fi setup.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.0.4"
+  #define MyAppVersion "1.0.5"
 #endif
 
 [Setup]
@@ -49,7 +49,7 @@ Source: "..\target\release\camspeak.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\target\release\camspeak_vcam.dll"; DestDir: "{app}"; Flags: ignoreversion restartreplace
 Source: "..\assets\logo\camspeak.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\drivers\vbcable\*"; DestDir: "{app}\drivers\vbcable"; Flags: ignoreversion recursesubdirs createallsubdirs
-Source: "..\drivers\adb\*"; DestDir: "{app}\drivers\adb"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\drivers\adb\*"; DestDir: "{app}\drivers\adb"; Flags: ignoreversion restartreplace recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{autoprograms}\CamSpeak"; Filename: "{app}\camspeak.exe"; IconFilename: "{app}\camspeak.ico"; Comment: "Encrypted Android webcam and microphone for Windows 11"
@@ -63,18 +63,22 @@ Filename: "{app}\camspeak.exe"; Parameters: "--setup --elevated"; StatusMsg: "Re
 Filename: "{app}\camspeak.exe"; Description: "Launch CamSpeak"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
-Filename: "{sys}\taskkill.exe"; Parameters: "/F /T /IM camspeak.exe"; Flags: runhidden; RunOnceId: "KillCamSpeak"
+Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM camspeak.exe"; Flags: runhidden; RunOnceId: "KillCamSpeak"
+Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM adb.exe"; Flags: runhidden; RunOnceId: "KillAdb"
 Filename: "{app}\camspeak.exe"; Parameters: "--uninstall-drivers --elevated"; Flags: runhidden waituntilterminated; RunOnceId: "UnregCamSpeak"
 
 [Code]
-// Force-stops any background CamSpeak process tree (including WebView2 helpers) and waits
-// until the process table confirms full exit so file replacement never hits a lock prompt.
+// Force-stops any background CamSpeak and bundled ADB processes WITHOUT `/T` tree-kill.
+// Important: when the in-app updater inside `camspeak.exe` launches this installer, Windows
+// records `camspeak.exe` as the installer's parent PID; passing `/T` to taskkill would walk
+// the process tree and kill this installer itself before the wizard ever opens.
 procedure StopRunningCamSpeak;
 var
   ResultCode: Integer;
   Tries: Integer;
 begin
-  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /T /IM camspeak.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM camspeak.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM adb.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   for Tries := 1 to 25 do
   begin
     Exec(ExpandConstant('{sys}\cmd.exe'), '/C tasklist /FI "IMAGENAME eq camspeak.exe" 2>nul | find /I "camspeak.exe" >nul', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);

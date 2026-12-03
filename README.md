@@ -18,8 +18,8 @@ Send the two links below to anyone running Windows 11 and Android. No extra driv
 
 | Platform | Package | Details | Download |
 | :--- | :--- | :--- | :--- |
-| Windows 11 x64 | `CamSpeak-Setup-1.0.4.exe` | Installs CamSpeak, stops any background instance cleanly before replacing files, registers the pure-Rust virtual camera, installs WHQL-signed VB-CABLE virtual mic, sets Private firewall rules, enables Start in System Tray by default, and suspends WebView2 when hidden for ~9 MB idle RAM. | [Download Windows Installer](https://camspeak.sheikhtech.workers.dev/download/windows) |
-| Android 8.0+ | `CamSpeak-Android-1.0.4.apk` | Universal signed APK supporting `arm64-v8a`, `armeabi-v7a`, and `x86_64` Android phones with adaptive 9:16 vertical and 16:9 horizontal viewfinder. | [Download Android APK](https://camspeak.sheikhtech.workers.dev/download/android) |
+| Windows 11 x64 | `CamSpeak-Setup-1.0.5.exe` | Installs CamSpeak, stops any background instance cleanly before replacing files, registers the pure-Rust virtual camera, installs WHQL-signed VB-CABLE virtual mic, sets Private firewall rules, enables Start in System Tray by default, and suspends WebView2 when hidden for ~9 MB idle RAM. | [Download Windows Installer](https://camspeak.sheikhtech.workers.dev/download/windows) |
+| Android 8.0+ | `CamSpeak-Android-1.0.5.apk` | Universal signed APK supporting `arm64-v8a`, `armeabi-v7a`, and `x86_64` Android phones with adaptive 9:16 vertical and 16:9 horizontal viewfinder. | [Download Android APK](https://camspeak.sheikhtech.workers.dev/download/android) |
 
 Both apps verify updates over HTTPS against `https://camspeak.sheikhtech.workers.dev/latest.json` and check SHA-256 digests before launching any update.
 

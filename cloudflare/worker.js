@@ -235,7 +235,7 @@ function renderLandingPage(manifest) {
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" />
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32' fill='none'%3E%3Crect x='1.5' y='1.5' width='29' height='29' rx='7.5' fill='%23141311' stroke='%232e2b26'/%3E%3Ccircle cx='13.8' cy='16' r='6.3' stroke='%23f5f3ef' stroke-width='2.1'/%3E%3Ccircle cx='13.8' cy='16' r='2.2' fill='%2310b981'/%3E%3Cpath d='M22.3 12.1A5.7 5.7 0 0 1 22.3 19.9' stroke='%2310b981' stroke-width='1.9' stroke-linecap='round'/%3E%3C/svg%3E" />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 512 512' fill='none'%3E%3Crect x='24' y='24' width='464' height='464' rx='112' fill='%2313181D'/%3E%3Crect x='25.5' y='25.5' width='461' height='461' rx='110.5' stroke='%23242E38' stroke-width='3'/%3E%3Ccircle cx='222' cy='256' r='104' stroke='%23F3F6F8' stroke-width='28'/%3E%3Ccircle cx='222' cy='256' r='34' fill='%2310B981'/%3E%3Ccircle cx='211' cy='245' r='8' fill='%23A7F3D0'/%3E%3Cpath d='M 358 192 A 92 92 0 0 1 358 320' stroke='%2310B981' stroke-width='24' stroke-linecap='round'/%3E%3Cpath d='M 398 156 A 144 144 0 0 1 398 356' stroke='%2310B981' stroke-opacity='0.45' stroke-width='22' stroke-linecap='round'/%3E%3C/svg%3E" />
   <style>
     /* Warm obsidian & ivory palette — strictly zero blue and zero purple hues.
        Accent triad: Signal Emerald (#10b981), Amber Gold (#f59e0b), Terracotta Coral (#f97316). */
@@ -901,12 +901,14 @@ function renderLandingPage(manifest) {
 
   <header class="topbar">
     <a class="brand" href="/">
-      <svg width="28" height="28" viewBox="0 0 32 32" fill="none" aria-hidden="true">
-        <rect x="1.5" y="1.5" width="29" height="29" rx="7.5" fill="#141311" stroke="#2e2a25" stroke-width="1" />
-        <circle cx="13.8" cy="16" r="6.3" stroke="#f5f2eb" stroke-width="2.1" />
-        <circle cx="13.8" cy="16" r="2.2" fill="#10b981" />
-        <path d="M 22.3 12.1 A 5.7 5.7 0 0 1 22.3 19.9" stroke="#f59e0b" stroke-width="1.9" stroke-linecap="round" />
-        <path d="M 24.9 9.8 A 9 9 0 0 1 24.9 22.2" stroke="#f97316" stroke-opacity="0.72" stroke-width="1.7" stroke-linecap="round" />
+      <svg width="32" height="32" viewBox="0 0 512 512" fill="none" aria-hidden="true">
+        <rect x="24" y="24" width="464" height="464" rx="112" fill="#13181D" />
+        <rect x="25.5" y="25.5" width="461" height="461" rx="110.5" stroke="#242E38" stroke-width="3" />
+        <circle cx="222" cy="256" r="104" stroke="#F3F6F8" stroke-width="28" />
+        <circle cx="222" cy="256" r="34" fill="#10B981" />
+        <circle cx="211" cy="245" r="8" fill="#A7F3D0" />
+        <path d="M 358 192 A 92 92 0 0 1 358 320" stroke="#10B981" stroke-width="24" stroke-linecap="round" />
+        <path d="M 398 156 A 144 144 0 0 1 398 356" stroke="#10B981" stroke-opacity="0.45" stroke-width="22" stroke-linecap="round" />
       </svg>
       <span>CamSpeak</span>
     </a>
@@ -1009,8 +1011,9 @@ function renderLandingPage(manifest) {
           <rect id="svg-pc-frame" x="260" y="42" width="228" height="102" rx="5" fill="#1f1c18" stroke="#10b981" stroke-width="1.2"/>
           <circle cx="374" cy="93" r="18" stroke="#f5f2eb" stroke-width="2.2"/>
           <circle cx="374" cy="93" r="6" fill="#10b981"/>
-          <path d="M 400 81 A 16 16 0 0 1 400 105" stroke="#f59e0b" stroke-width="2.2" stroke-linecap="round"/>
-          <path d="M 408 74 A 24 24 0 0 1 408 112" stroke="#f97316" stroke-width="2" stroke-linecap="round" opacity="0.8"/>
+          <circle cx="372" cy="91" r="1.5" fill="#a7f3d0"/>
+          <path d="M 400 81 A 16 16 0 0 1 400 105" stroke="#10b981" stroke-width="2.2" stroke-linecap="round"/>
+          <path d="M 408 74 A 24 24 0 0 1 408 112" stroke="#10b981" stroke-width="2" stroke-linecap="round" opacity="0.45"/>
           <text x="268" y="56" fill="#10b981" font-family="JetBrains Mono, monospace" font-size="9" id="svg-pc-res">1920x1080 · 16:9</text>
 
           <!-- Animated live audio waveform bars on PC bottom strip -->
