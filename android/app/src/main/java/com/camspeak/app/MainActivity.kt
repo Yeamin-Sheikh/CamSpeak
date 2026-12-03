@@ -87,7 +87,7 @@ class MainActivity : ComponentActivity() {
     private var orientationMode by mutableStateOf("auto") // "auto", "landscape", "portrait", "manual"
     private var rotationDeg by mutableIntStateOf(90)
     private var sensorBucketDeg by mutableIntStateOf(0) // 0, 90, 180, 270 physical phone tilt
-    private var mirrorVideo by mutableStateOf(false)
+    private var mirrorVideo by mutableStateOf(true)
     private var torchOn by mutableStateOf(false)
     private var videoPaused by mutableStateOf(false)
     private var audioMuted by mutableStateOf(false)
@@ -158,7 +158,13 @@ class MainActivity : ComponentActivity() {
         pinText = prefs.getString("pin", "") ?: ""
         orientationMode = prefs.getString("orientation_mode", "auto") ?: "auto"
         autoConnectEnabled = prefs.getBoolean("auto_connect", true)
-        mirrorVideo = prefs.getBoolean("mirror_video", false)
+        mirrorVideo = prefs.getBoolean("mirror_video", true)
+        videoPaused = prefs.getBoolean("video_paused", false)
+        audioMuted = prefs.getBoolean("audio_muted", false)
+        activeWidth = prefs.getInt("video_width", 1280)
+        activeHeight = prefs.getInt("video_height", 720)
+        activeFps = prefs.getInt("video_fps", 30)
+        activeBitrateKbps = if (activeWidth >= 1920) 6500 else 4500
 
         setupOrientationSensor()
         handleLaunchIntent(intent)
@@ -230,11 +236,12 @@ class MainActivity : ComponentActivity() {
 
         val computed = when (orientationMode) {
             "landscape" -> {
-                // Horizontal 16:9 widescreen fill (0 degrees on standard 90-degree landscape sensors)
-                if (isFront && sensor == 270) 0 else 0
+                // Horizontal 16:9 widescreen fill: keep upright whether phone is held left-up or right-up.
+                if (sensorBucketDeg == 90) 180 else 0
             }
             "portrait" -> {
-                if (isFront) 270 else 90
+                // Vertical 9:16 upright using the active sensor's exact hardware mounting angle.
+                ((sensor % 360) + 360) % 360
             }
             "auto" -> {
                 if (isFront) {
@@ -246,12 +253,11 @@ class MainActivity : ComponentActivity() {
             else -> rotationDeg
         }
 
-        if (computed != rotationDeg) {
-            rotationDeg = computed
-            cameraEncoder?.setRotation(rotationDeg)
-            if (pushCaps && connectionState == "streaming") {
-                CamSpeakNative.nativeSendCapabilities(currentCapsJson())
-            }
+        val changed = computed != rotationDeg
+        rotationDeg = computed
+        cameraEncoder?.setRotation(rotationDeg)
+        if (changed && pushCaps && connectionState == "streaming") {
+            CamSpeakNative.nativeSendCapabilities(currentCapsJson())
         }
     }
 
@@ -280,6 +286,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun savePrefs() {
+        val activeFacing = activeCameraInfo()?.facing ?: "back"
         prefs.edit()
             .putString("mode", mode)
             .putString("host_ip", hostIp)
@@ -288,6 +295,12 @@ class MainActivity : ComponentActivity() {
             .putString("orientation_mode", orientationMode)
             .putBoolean("auto_connect", autoConnectEnabled)
             .putBoolean("mirror_video", mirrorVideo)
+            .putBoolean("video_paused", videoPaused)
+            .putBoolean("audio_muted", audioMuted)
+            .putString("camera_facing", activeFacing)
+            .putInt("video_width", activeWidth)
+            .putInt("video_height", activeHeight)
+            .putInt("video_fps", activeFps)
             .apply()
     }
 
@@ -320,10 +333,13 @@ class MainActivity : ComponentActivity() {
     private fun initCaptureHardware() {
         if (cameras.isEmpty()) {
             cameras = CapabilityProbe.probeCameras(this)
-            cameras.firstOrNull()?.let { first ->
-                activeCameraId = first.id
-                val preferred = first.resolutions.firstOrNull { it.width == 1280 && it.height == 720 }
-                    ?: first.resolutions.first()
+            val savedFacing = prefs.getString("camera_facing", "back") ?: "back"
+            val chosen = cameras.firstOrNull { it.facing == savedFacing } ?: cameras.firstOrNull()
+            chosen?.let { cam ->
+                activeCameraId = cam.id
+                val preferred = cam.resolutions.firstOrNull { it.width == activeWidth && it.height == activeHeight }
+                    ?: cam.resolutions.firstOrNull { it.width == 1280 && it.height == 720 }
+                    ?: cam.resolutions.first()
                 activeWidth = preferred.width
                 activeHeight = preferred.height
                 recomputeEffectiveRotation(pushCaps = false)
@@ -344,6 +360,7 @@ class MainActivity : ComponentActivity() {
                     }
                 },
             )
+            cameraEncoder?.setVideoPaused(videoPaused)
             startCameraPipeline()
         }
 
@@ -356,6 +373,7 @@ class MainActivity : ComponentActivity() {
                     }
                 },
             )
+            audioCapturer?.setMuted(audioMuted)
             audioCapturer?.start()
         }
     }
@@ -596,11 +614,13 @@ class MainActivity : ComponentActivity() {
             "set_video_paused" -> {
                 videoPaused = cmd.optBoolean("paused", false)
                 cameraEncoder?.setVideoPaused(videoPaused)
-                CamSpeakNative.nativeSendControlAck(true, "Updated video pause", currentCapsJson())
+                savePrefs()
+                CamSpeakNative.nativeSendControlAck(true, "Updated camera state", currentCapsJson())
             }
             "set_audio_muted" -> {
                 audioMuted = cmd.optBoolean("muted", false)
                 audioCapturer?.setMuted(audioMuted)
+                savePrefs()
                 CamSpeakNative.nativeSendControlAck(true, "Updated mic mute", currentCapsJson())
             }
             "request_keyframe" -> {
@@ -615,12 +635,23 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun cycleCamera() {
-        if (cameras.size < 2) return
-        val idx = cameras.indexOfFirst { it.id == activeCameraId }.coerceAtLeast(0)
-        val next = cameras[(idx + 1) % cameras.size]
-        activeCameraId = next.id
+    /**
+     * Switches directly between the primary Back camera and primary Front camera on every tap
+     * so users never land on an auxiliary depth, macro, or monochrome sensor.
+     */
+    private fun switchFrontBackCamera() {
+        val current = activeCameraInfo() ?: return
+        val primaryBack = cameras.firstOrNull { it.facing == "back" }
+        val primaryFront = cameras.firstOrNull { it.facing == "front" }
+        val target = if (current.facing == "front") {
+            primaryBack ?: cameras.firstOrNull { it.id != current.id }
+        } else {
+            primaryFront ?: cameras.firstOrNull { it.id != current.id }
+        } ?: return
+
+        activeCameraId = target.id
         torchOn = false
+        savePrefs()
         recomputeEffectiveRotation(pushCaps = false)
         startCameraPipeline()
         if (connectionState == "streaming") {
@@ -648,6 +679,44 @@ class MainActivity : ComponentActivity() {
         activeWidth = next.width
         activeHeight = next.height
         activeBitrateKbps = if (activeWidth >= 1920) 6500 else 4500
+        savePrefs()
+        startCameraPipeline()
+        if (connectionState == "streaming") {
+            cameraEncoder?.setStreamingActive(true)
+            CamSpeakNative.nativeSendCapabilities(currentCapsJson())
+        }
+    }
+
+    /**
+     * Restores camera, orientation, mirror, audio, and auto-connect settings back to clean defaults
+     * while preserving saved PIN and PC address so the user stays paired without re-scanning QR.
+     */
+    private fun resetSettingsToDefaults() {
+        orientationMode = "auto"
+        mirrorVideo = true
+        autoConnectEnabled = true
+        userManuallyDisconnected = false
+        torchOn = false
+        videoPaused = false
+        audioMuted = false
+        diagnostic = null
+
+        val primaryBack = cameras.firstOrNull { it.facing == "back" } ?: cameras.firstOrNull()
+        if (primaryBack != null) {
+            activeCameraId = primaryBack.id
+            val pref = primaryBack.resolutions.firstOrNull { it.width == 1280 && it.height == 720 }
+                ?: primaryBack.resolutions.first()
+            activeWidth = pref.width
+            activeHeight = pref.height
+        }
+        activeFps = 30
+        activeBitrateKbps = 4500
+        savePrefs()
+
+        recomputeEffectiveRotation(pushCaps = false)
+        cameraEncoder?.setTorch(false)
+        cameraEncoder?.setVideoPaused(false)
+        audioCapturer?.setMuted(false)
         startCameraPipeline()
         if (connectionState == "streaming") {
             cameraEncoder?.setStreamingActive(true)
@@ -685,10 +754,20 @@ class MainActivity : ComponentActivity() {
                 if (connectionState == "disconnected" && !qrScanning) {
                     val port = portText.trim().toIntOrNull()?.takeIf { it in 1024..65535 } ?: 47820
 
-                    // 1. Prefer USB ADB tunnel immediately if cable is connected.
-                    val usbReady = withContext(Dispatchers.IO) {
-                        CamSpeakNative.nativeProbeTcp("127.0.0.1", port, 180)
+                    // 1. Prefer USB ADB tunnel only when a USB cable is actually plugged in,
+                    // avoiding stale localhost sockets when the user unplugged for Wi-Fi mode.
+                    val usbPlugged = try {
+                        val bIntent = registerReceiver(null, android.content.IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+                        val plugged = bIntent?.getIntExtra(android.os.BatteryManager.EXTRA_PLUGGED, 0) ?: 0
+                        (plugged and android.os.BatteryManager.BATTERY_PLUGGED_USB) != 0
+                    } catch (_: Exception) {
+                        false
                     }
+                    val usbReady = if (usbPlugged) {
+                        withContext(Dispatchers.IO) {
+                            CamSpeakNative.nativeProbeTcp("127.0.0.1", port, 180)
+                        }
+                    } else false
                     if (usbReady && connectionState == "disconnected" && !userManuallyDisconnected) {
                         startStreamConnection(overrideMode = "usb", overrideHost = "127.0.0.1")
                         delay(3500)
@@ -906,7 +985,7 @@ class MainActivity : ComponentActivity() {
                             contentAlignment = Alignment.Center,
                         ) {
                             Text(
-                                text = "Camera paused · Privacy slate active",
+                                text = "Camera off · Privacy screen active",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = Color(0xFFFDE68A),
                             )
@@ -959,38 +1038,40 @@ class MainActivity : ComponentActivity() {
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             CompactControlButton(
-                                label = "Flip lens",
+                                label = "Switch cam",
                                 active = false,
                                 modifier = Modifier.weight(1f),
-                                onClick = { cycleCamera() },
+                                onClick = { switchFrontBackCamera() },
                             )
                             CompactControlButton(
-                                label = if (videoPaused) "Resume" else "Pause",
+                                label = if (videoPaused) "Cam: Off" else "Cam: On",
                                 active = videoPaused,
                                 modifier = Modifier.weight(1f),
                                 onClick = {
                                     videoPaused = !videoPaused
                                     cameraEncoder?.setVideoPaused(videoPaused)
+                                    savePrefs()
                                     if (connectionState == "streaming") {
                                         CamSpeakNative.nativeSendCapabilities(currentCapsJson())
                                     }
                                 },
                             )
                             CompactControlButton(
-                                label = if (audioMuted) "Unmute" else "Mute",
+                                label = if (audioMuted) "Mic: Off" else "Mic: On",
                                 active = audioMuted,
                                 danger = audioMuted,
                                 modifier = Modifier.weight(1f),
                                 onClick = {
                                     audioMuted = !audioMuted
                                     audioCapturer?.setMuted(audioMuted)
+                                    savePrefs()
                                     if (connectionState == "streaming") {
                                         CamSpeakNative.nativeSendCapabilities(currentCapsJson())
                                     }
                                 },
                             )
 
-                            // Crisp three-dot menu hiding Orientation, Rotate, Mirror, Torch, Quality, Auto-connect, Reconnect & Updates
+                            // Crisp three-dot menu with plain everyday wording
                             Box {
                                 Box(
                                     modifier = Modifier
@@ -1015,20 +1096,19 @@ class MainActivity : ComponentActivity() {
                                     containerColor = colors.surface,
                                 ) {
                                     val orientLabel = when (orientationMode) {
-                                        "landscape" -> "Horizontal 16:9"
-                                        "portrait" -> "Vertical 9:16"
-                                        "auto" -> "Auto sensor"
-                                        else -> "Manual ${rotationDeg}°"
+                                        "landscape" -> "Horizontal"
+                                        "portrait" -> "Vertical"
+                                        "auto" -> "Auto"
+                                        else -> "Custom ${rotationDeg}°"
                                     }
                                     DropdownMenuItem(
                                         text = { Text("Orientation: $orientLabel") },
                                         onClick = {
                                             cycleOrientationMode()
-                                            overflowOpen = false
                                         },
                                     )
                                     DropdownMenuItem(
-                                        text = { Text("Rotate 90° (now ${rotationDeg}°)") },
+                                        text = { Text("Rotate picture 90° (${rotationDeg}°)") },
                                         onClick = {
                                             orientationMode = "manual"
                                             rotationDeg = (rotationDeg + 90) % 360
@@ -1037,36 +1117,35 @@ class MainActivity : ComponentActivity() {
                                             if (connectionState == "streaming") {
                                                 CamSpeakNative.nativeSendCapabilities(currentCapsJson())
                                             }
-                                            overflowOpen = false
                                         },
                                     )
                                     DropdownMenuItem(
-                                        text = { Text("Mirror video: ${if (mirrorVideo) "On" else "Off"}") },
+                                        text = { Text("Mirror image: ${if (mirrorVideo) "On" else "Off"}") },
                                         onClick = {
                                             mirrorVideo = !mirrorVideo
                                             savePrefs()
                                             if (connectionState == "streaming") {
                                                 CamSpeakNative.nativeSendCapabilities(currentCapsJson())
                                             }
-                                            overflowOpen = false
                                         },
                                     )
+                                    if (activeCameraInfo()?.hasFlash == true) {
+                                        DropdownMenuItem(
+                                            text = { Text("Flashlight: ${if (torchOn) "On" else "Off"}") },
+                                            onClick = {
+                                                torchOn = !torchOn
+                                                cameraEncoder?.setTorch(torchOn)
+                                                if (connectionState == "streaming") {
+                                                    CamSpeakNative.nativeSendCapabilities(currentCapsJson())
+                                                }
+                                            },
+                                        )
+                                    }
+                                    val qualityTag = "${minOf(activeWidth, activeHeight)}p"
                                     DropdownMenuItem(
-                                        text = { Text("Flashlight torch: ${if (torchOn) "On" else "Off"}") },
-                                        onClick = {
-                                            torchOn = !torchOn
-                                            cameraEncoder?.setTorch(torchOn)
-                                            if (connectionState == "streaming") {
-                                                CamSpeakNative.nativeSendCapabilities(currentCapsJson())
-                                            }
-                                            overflowOpen = false
-                                        },
-                                    )
-                                    DropdownMenuItem(
-                                        text = { Text("Quality: ${activeWidth}x${activeHeight} · ${activeFps}fps") },
+                                        text = { Text("Video quality: $qualityTag (${activeFps} fps)") },
                                         onClick = {
                                             cycleResolution()
-                                            overflowOpen = false
                                         },
                                     )
                                     DropdownMenuItem(
@@ -1075,15 +1154,21 @@ class MainActivity : ComponentActivity() {
                                             autoConnectEnabled = !autoConnectEnabled
                                             if (autoConnectEnabled) userManuallyDisconnected = false
                                             savePrefs()
-                                            overflowOpen = false
                                         },
                                     )
                                     HorizontalDivider(color = colors.outline)
                                     DropdownMenuItem(
-                                        text = { Text("Reconnect stream") },
+                                        text = { Text("Reconnect") },
                                         onClick = {
                                             overflowOpen = false
                                             reconnectStream()
+                                        },
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Reset to defaults") },
+                                        onClick = {
+                                            overflowOpen = false
+                                            resetSettingsToDefaults()
                                         },
                                     )
                                     DropdownMenuItem(

@@ -24,7 +24,7 @@ pub struct AppConfig {
     pub minimize_to_tray: bool,
     #[serde(default = "default_true")]
     pub auto_wake_on_meeting: bool,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub mirror_output: bool,
     #[serde(default = "default_update_url")]
     pub update_url: String,
@@ -63,7 +63,7 @@ impl Default for AppConfig {
             start_with_windows: true,
             minimize_to_tray: true,
             auto_wake_on_meeting: true,
-            mirror_output: false,
+            mirror_output: true,
             update_url: DEFAULT_UPDATE_MANIFEST_URL.to_string(),
             preferred_audio_output: None,
             audio_gain_pct: 100,

@@ -44,9 +44,31 @@ object CapabilityProbe {
             emptyArray()
         }
 
+        val rawCameras = mutableListOf<CameraInfoItem>()
+
         for (id in ids) {
             try {
                 val chars = manager.getCameraCharacteristics(id)
+
+                // Skip depth-only and monochrome auxiliary sensors (common bokeh/macro helpers on Android
+                // that output black-and-white frames instead of a real color webcam feed).
+                val caps = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: IntArray(0)
+                if (!caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_BACKWARD_COMPATIBLE)) {
+                    continue
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+                    caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MONOCHROME)
+                ) {
+                    continue
+                }
+                val cfa = chars.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                    (cfa == CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_MONO ||
+                        cfa == CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_NIR)
+                ) {
+                    continue
+                }
+
                 val facingInt = chars.get(CameraCharacteristics.LENS_FACING)
                     ?: CameraCharacteristics.LENS_FACING_BACK
                 val facing = when (facingInt) {
@@ -55,23 +77,12 @@ object CapabilityProbe {
                     else -> "back"
                 }
 
-                val label = when (facing) {
-                    "back" -> {
-                        backIdx += 1
-                        if (backIdx == 1) "Back Camera" else "Back Camera #$backIdx"
-                    }
-                    "front" -> {
-                        frontIdx += 1
-                        if (frontIdx == 1) "Front Camera" else "Front Camera #$frontIdx"
-                    }
-                    else -> "External Camera ($id)"
-                }
-
                 val hasFlash = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
                 val orientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
 
                 val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
                 val availableSizes = map?.getOutputSizes(SurfaceTexture::class.java)?.toList().orEmpty()
+                if (availableSizes.isEmpty()) continue
 
                 val resolutions = preferredResolutions.filter { pref ->
                     availableSizes.any { it.width == pref.width && it.height == pref.height }
@@ -91,10 +102,10 @@ object CapabilityProbe {
                     fpsOptions.add(60)
                 }
 
-                result.add(
+                rawCameras.add(
                     CameraInfoItem(
                         id = id,
-                        label = label,
+                        label = "",
                         facing = facing,
                         hasFlash = hasFlash,
                         sensorOrientation = orientation,
@@ -105,6 +116,40 @@ object CapabilityProbe {
             } catch (_: Exception) {
                 // Skip restricted logical/depth sub-cameras gracefully.
             }
+        }
+
+        // Filter out unmarked low-res auxiliary depth/bokeh back sensors (e.g. 2MP monochrome helpers
+        // that omit the Camera2 MONOCHROME flag on MediaTek/Unisoc phones and max out below 1080p
+        // when the primary back camera supports 1080p).
+        val primaryBackHas1080p = rawCameras.firstOrNull { it.facing == "back" }
+            ?.resolutions?.any { it.width >= 1920 && it.height >= 1080 } == true
+        var keptPrimaryBack = false
+        val filtered = rawCameras.filter { cam ->
+            if (cam.facing == "back") {
+                if (!keptPrimaryBack) {
+                    keptPrimaryBack = true
+                    true
+                } else {
+                    !primaryBackHas1080p || cam.resolutions.any { it.width >= 1920 && it.height >= 1080 }
+                }
+            } else {
+                true
+            }
+        }
+
+        for (cam in filtered) {
+            val label = when (cam.facing) {
+                "back" -> {
+                    backIdx += 1
+                    if (backIdx == 1) "Back Camera" else "Back Camera #$backIdx"
+                }
+                "front" -> {
+                    frontIdx += 1
+                    if (frontIdx == 1) "Front Camera" else "Front Camera #$frontIdx"
+                }
+                else -> "External Camera (${cam.id})"
+            }
+            result.add(cam.copy(label = label))
         }
 
         // Prefer primary back camera first, then front camera.

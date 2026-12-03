@@ -261,13 +261,21 @@ pub fn spawn_stream_server(state: Arc<AppState>, vcam: Arc<VcamHost>) {
                 continue;
             }
 
-            let gen_id = active_generation.fetch_add(1, Ordering::AcqRel) + 1;
             let st = state.clone();
             let vc = vcam.clone();
             let lim = limiter.clone();
             let gen_ref = active_generation.clone();
 
             tokio::spawn(async move {
+                // Ignore zero-byte TCP reachability probes (used by Android Auto-Connect) so they
+                // never bump `active_generation`, drop a live stream, or log bogus CS-NET-103 errors.
+                let mut peek_buf = [0u8; 4];
+                match tokio::time::timeout(Duration::from_secs(3), stream.peek(&mut peek_buf)).await {
+                    Ok(Ok(n)) if n >= 4 => {}
+                    _ => return,
+                }
+
+                let gen_id = gen_ref.fetch_add(1, Ordering::AcqRel) + 1;
                 if let Err(err) = handle_client(stream, peer, st.clone(), vc.clone(), lim, gen_ref.clone(), gen_id).await {
                     if gen_ref.load(Ordering::Acquire) == gen_id {
                         st.push_error(err);
@@ -590,6 +598,7 @@ async fn handle_client(
                             if let Some(caps) = ack.capabilities {
                                 let rot = caps.rotation_deg;
                                 let _ = dec_tx.try_send(DecodeMsg::SetRotation(rot));
+                                state.config.lock().mirror_output = caps.mirror_video;
                                 state.set_capabilities(caps);
                             }
                             if let Some(err) = ack.error {
@@ -601,6 +610,11 @@ async fn handle_client(
                         if let Ok(caps) = serde_json::from_slice::<DeviceCapabilitiesPayload>(&plaintext) {
                             let rot = caps.rotation_deg;
                             let _ = dec_tx.try_send(DecodeMsg::SetRotation(rot));
+                            state.config.lock().mirror_output = caps.mirror_video;
+                            *state.local_video_paused.lock() = caps.video_paused;
+                            if caps.video_paused {
+                                vcam.set_paused();
+                            }
                             state.set_capabilities(caps);
                         }
                     }
@@ -760,16 +774,8 @@ fn run_decode_worker(
                                     (frame.width, frame.height, frame.nv12)
                                 };
 
-                                // Apply horizontal mirror flip directly to virtual camera output if requested.
-                                let mirror_vcam = state.config.lock().mirror_output
-                                    || state
-                                        .telemetry
-                                        .lock()
-                                        .capabilities
-                                        .as_ref()
-                                        .map(|c| c.mirror_video)
-                                        .unwrap_or(false);
-                                if mirror_vcam {
+                                // Apply horizontal mirror flip directly to virtual camera output when enabled.
+                                if state.config.lock().mirror_output {
                                     flip_nv12_horizontal(&mut nv12_ready, fw, fh);
                                 }
 

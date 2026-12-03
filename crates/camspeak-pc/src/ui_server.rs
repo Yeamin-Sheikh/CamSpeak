@@ -194,6 +194,7 @@ enum UiAction {
     SetAutoWakeOnMeeting { enabled: bool },
     RotatePin,
     UpdateHostName { host_name: String },
+    ResetConfig,
     Reconnect,
     CheckUpdates,
     InstallUpdate,
@@ -511,6 +512,57 @@ async fn handle_action(
         UiAction::ClearErrors => {
             ctx.state.clear_errors();
             (true, "Diagnostics cleared.".to_string())
+        }
+        UiAction::ResetConfig => {
+            let defaults = camspeak_core::config::AppConfig::default();
+            {
+                let mut cfg = ctx.state.config.lock();
+                let keep_pin = cfg.pairing_pin.clone();
+                let keep_port = cfg.stream_port;
+                let keep_ui_port = cfg.ui_port;
+                let keep_name = cfg.host_name.clone();
+                *cfg = defaults;
+                cfg.pairing_pin = keep_pin;
+                cfg.stream_port = keep_port;
+                cfg.ui_port = keep_ui_port;
+                cfg.host_name = keep_name;
+                cfg.sanitize();
+            }
+            ctx.state.save_config();
+            *ctx.state.local_video_paused.lock() = false;
+            ctx.state.audio_buf.set_muted(false);
+            ctx.state.audio_buf.set_gain_pct(100);
+            ctx.state.audio_buf.set_noise_gate_db(100.0);
+            let _ = set_start_with_windows(true);
+            let _ = ctx.state.audio_reload_tx.send(());
+
+            // Also reset connected phone framing, orientation, mirror, pause, mute, and torch cleanly.
+            let _ = ctx.state.send_control(ControlCommand::SetOrientationMode {
+                mode: "auto".to_string(),
+            });
+            let _ = ctx
+                .state
+                .send_control(ControlCommand::SetMirrorVideo { enabled: true });
+            let _ = ctx.state.send_control(ControlCommand::SetVideoFormat {
+                width: 1280,
+                height: 720,
+                fps: 30,
+                bitrate_kbps: 4500,
+            });
+            let _ = ctx
+                .state
+                .send_control(ControlCommand::SetTorch { enabled: false });
+            let _ = ctx
+                .state
+                .send_control(ControlCommand::SetVideoPaused { paused: false });
+            let _ = ctx
+                .state
+                .send_control(ControlCommand::SetAudioMuted { muted: false });
+
+            (
+                true,
+                "Settings reset to defaults (Auto orientation, Mirror on, 720p 30 fps).".to_string(),
+            )
         }
     };
 

@@ -100,6 +100,7 @@
   let lastPin = "";
   let lastIp = "";
   let lastCapsKey = "";
+  let lastFormatKey = "";
   let lastOutputsKey = "";
   let toastTimer = null;
   let previewPending = false;
@@ -224,7 +225,7 @@
     mRtt.textContent = streaming ? String(tel.rtt_ms) : "--";
 
     btnMuteMic.setAttribute("aria-pressed", String(tel.audio_muted));
-    btnMuteMic.classList.add("is-muted");
+    btnMuteMic.classList.toggle("is-muted", Boolean(tel.audio_muted));
     micBtnLabel.textContent = tel.audio_muted ? "Mic muted" : "Mic live";
     if (document.activeElement !== gainSlider) {
       gainSlider.value = String(tel.audio_gain_pct);
@@ -266,6 +267,41 @@
       selLens.disabled = !streaming || (caps.cameras || []).length === 0;
       if (caps.active_camera_id && document.activeElement !== selLens) {
         selLens.value = caps.active_camera_id;
+      }
+
+      // Dynamically restrict Video quality options to what the active phone camera truly supports,
+      // and hide Flashlight when the active lens (e.g. front selfie camera) has no LED flash.
+      const activeCam =
+        (caps.cameras || []).find((c) => c.id === caps.active_camera_id) ||
+        (caps.cameras || [])[0];
+      if (activeCam) {
+        btnTorch.hidden = !activeCam.has_flash;
+        const formatPairs = [];
+        const resList = activeCam.resolutions || [];
+        const fpsList = activeCam.fps_options && activeCam.fps_options.length ? activeCam.fps_options : [30];
+        for (const r of resList) {
+          for (const fps of fpsList) {
+            formatPairs.push({ w: r.width, h: r.height, fps });
+          }
+        }
+        const fmtKey = JSON.stringify(formatPairs);
+        if (fmtKey !== lastFormatKey && formatPairs.length > 0) {
+          lastFormatKey = fmtKey;
+          selFormat.innerHTML = "";
+          for (const f of formatPairs) {
+            const opt = document.createElement("option");
+            opt.value = `${f.w}x${f.h}x${f.fps}`;
+            opt.textContent = `${Math.min(f.w, f.h)}p · ${f.fps} fps`;
+            selFormat.appendChild(opt);
+          }
+        }
+        const activeFmtVal = `${caps.active_width}x${caps.active_height}x${caps.active_fps}`;
+        if (
+          document.activeElement !== selFormat &&
+          Array.from(selFormat.options).some((o) => o.value === activeFmtVal)
+        ) {
+          selFormat.value = activeFmtVal;
+        }
       }
     } else {
       selLens.disabled = true;
@@ -498,21 +534,18 @@
     activeRotation = (activeRotation + 90) % 360;
     rotVal.textContent = `${activeRotation}°`;
     postAction({ action: "set_rotation", degrees: activeRotation });
-    camMoreMenu.hidePopover();
   });
 
   btnMirrorOut.addEventListener("click", () => {
     activeMirrorOut = !activeMirrorOut;
     mirrorOutVal.textContent = activeMirrorOut ? "On" : "Off";
     postAction({ action: "set_mirror_output", enabled: activeMirrorOut });
-    camMoreMenu.hidePopover();
   });
 
   btnTorch.addEventListener("click", () => {
     activeTorch = !activeTorch;
     torchVal.textContent = activeTorch ? "On" : "Off";
     postAction({ action: "set_torch", enabled: activeTorch });
-    camMoreMenu.hidePopover();
   });
 
   btnFocus.addEventListener("click", () => {
@@ -553,6 +586,15 @@
 
   $("btn-install-drivers").addEventListener("click", () => {
     postAction({ action: "install_drivers" });
+  });
+
+  $("btn-reset-config").addEventListener("click", () => {
+    postAction({ action: "reset_config" });
+  });
+
+  $("btn-more-reset").addEventListener("click", () => {
+    try { camMoreMenu.hidePopover(); } catch {}
+    postAction({ action: "reset_config" });
   });
 
   $("btn-reinstall-drv").addEventListener("click", () => {
