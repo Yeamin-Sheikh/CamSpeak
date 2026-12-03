@@ -201,26 +201,28 @@ async function streamArtifact(artifact, isHead) {
 
 function renderLandingPage(manifest) {
   const ver = escapeHtml(manifest?.version || "1.0.4");
-  const releasedRaw = manifest?.released_at || "";
-  const releasedDate = releasedRaw
-    ? escapeHtml(
-        new Date(releasedRaw).toLocaleDateString("en-US", {
-          year: "numeric",
-          month: "short",
-          day: "numeric",
-        }),
-      )
-    : "Latest release";
-  const releaseNotes = escapeHtml(
-    manifest?.notes ||
-      "Encrypted Windows 11 virtual camera, 48 kHz virtual microphone, USB and Wi-Fi auto-reconnect.",
-  );
   const winName = escapeHtml(manifest?.windows?.filename || `CamSpeak-Setup-${ver}.exe`);
   const winSize = formatBytes(manifest?.windows?.size_bytes);
-  const winSha = escapeHtml(manifest?.windows?.sha256 || "Pending release");
+  const winSha = escapeHtml(manifest?.windows?.sha256 || "Pending");
   const apkName = escapeHtml(manifest?.android?.filename || `CamSpeak-Android-${ver}.apk`);
   const apkSize = formatBytes(manifest?.android?.size_bytes);
-  const apkSha = escapeHtml(manifest?.android?.sha256 || "Pending release");
+  const apkSha = escapeHtml(manifest?.android?.sha256 || "Pending");
+  const rawNotes = String(manifest?.notes || "").trim();
+  const improvements = rawNotes
+    ? rawNotes
+        .split(/(?:\r?\n|[.;])\s+/)
+        .map((s) => s.replace(/^[-*•\s]+/, "").trim())
+        .filter((s) => s.length > 6)
+        .slice(0, 3)
+    : [
+        "Go to download page button inside PC Settings",
+        "Adaptive 9:16 vertical viewfinder on Android",
+        "Zero-prompt background upgrade installer on Windows 11",
+      ];
+
+  const improvementItems = improvements
+    .map((line) => `<li>${escapeHtml(line)}</li>`)
+    .join("");
 
   return `<!DOCTYPE html>
 <html lang="en">
@@ -228,74 +230,84 @@ function renderLandingPage(manifest) {
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta name="color-scheme" content="light dark" />
-  <title>CamSpeak — Native Android Webcam and Microphone for Windows 11</title>
-  <meta name="description" content="Turn any Android phone into a low-latency, end-to-end encrypted Windows 11 virtual camera and microphone over USB or Wi-Fi." />
+  <title>CamSpeak — Phone to Windows 11 Webcam &amp; Mic</title>
+  <meta name="description" content="Minimal, encrypted Android webcam and microphone bridge for Windows 11." />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" />
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32' fill='none'%3E%3Crect x='1.5' y='1.5' width='29' height='29' rx='7.5' fill='%2313181D' stroke='%2326313B'/%3E%3Ccircle cx='13.8' cy='16' r='6.3' stroke='%23F3F6F8' stroke-width='2.1'/%3E%3Ccircle cx='13.8' cy='16' r='2.2' fill='%2310B981'/%3E%3Cpath d='M22.3 12.1A5.7 5.7 0 0 1 22.3 19.9' stroke='%2310B981' stroke-width='1.9' stroke-linecap='round'/%3E%3C/svg%3E" />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32' fill='none'%3E%3Crect x='1.5' y='1.5' width='29' height='29' rx='7.5' fill='%23141311' stroke='%232e2b26'/%3E%3Ccircle cx='13.8' cy='16' r='6.3' stroke='%23f5f3ef' stroke-width='2.1'/%3E%3Ccircle cx='13.8' cy='16' r='2.2' fill='%2310b981'/%3E%3Cpath d='M22.3 12.1A5.7 5.7 0 0 1 22.3 19.9' stroke='%2310b981' stroke-width='1.9' stroke-linecap='round'/%3E%3C/svg%3E" />
   <style>
+    /* Warm obsidian & ivory palette — strictly zero blue and zero purple hues.
+       Accent triad: Signal Emerald (#10b981), Amber Gold (#f59e0b), Terracotta Coral (#f97316). */
     :root {
-      --bg-light: #f6f8fa;
+      --bg-light: #f8f6f1;
       --surface-light: #ffffff;
-      --surface-subtle-light: #eef2f5;
-      --border-light: #dce3ea;
-      --border-strong-light: #c2ccd6;
-      --ink-light: #10161c;
-      --ink-muted-light: #52606e;
-      --accent-light: #059669;
-      --accent-hover-light: #047857;
-      --accent-ink-light: #ffffff;
-      --scroll-track-light: #eef2f5;
-      --scroll-thumb-light: #aebac6;
+      --surface-2-light: #f1ede4;
+      --border-light: #e2dcd0;
+      --border-hi-light: #cdc5b6;
+      --ink-light: #161513;
+      --muted-light: #635d54;
+      --emerald-light: #059669;
+      --emerald-hover-light: #047857;
+      --emerald-ink-light: #ffffff;
+      --amber-light: #d97706;
+      --coral-light: #ea580c;
+      --scroll-track-light: #efebe2;
+      --scroll-thumb-light: #bfb6a6;
 
-      --bg-dark: #0d1116;
-      --surface-dark: #141a21;
-      --surface-subtle-dark: #1b232c;
-      --border-dark: #25313d;
-      --border-strong-dark: #354556;
-      --ink-dark: #f0f4f8;
-      --ink-muted-dark: #8e9ead;
-      --accent-dark: #10b981;
-      --accent-hover-dark: #059669;
-      --accent-ink-dark: #061b13;
-      --scroll-track-dark: #141a21;
-      --scroll-thumb-dark: #3b4b5c;
+      --bg-dark: #0c0b0a;
+      --surface-dark: #141311;
+      --surface-2-dark: #1d1b18;
+      --border-dark: #2c2924;
+      --border-hi-dark: #3e3932;
+      --ink-dark: #f5f2eb;
+      --muted-dark: #9e9689;
+      --emerald-dark: #10b981;
+      --emerald-hover-dark: #059669;
+      --emerald-ink-dark: #061b13;
+      --amber-dark: #f59e0b;
+      --coral-dark: #f97316;
+      --scroll-track-dark: #141311;
+      --scroll-thumb-dark: #454038;
 
       --bg: var(--bg-light);
       --surface: var(--surface-light);
-      --surface-subtle: var(--surface-subtle-light);
+      --surface-2: var(--surface-2-light);
       --border: var(--border-light);
-      --border-strong: var(--border-strong-light);
+      --border-hi: var(--border-hi-light);
       --ink: var(--ink-light);
-      --ink-muted: var(--ink-muted-light);
-      --accent: var(--accent-light);
-      --accent-hover: var(--accent-hover-light);
-      --accent-ink: var(--accent-ink-light);
+      --muted: var(--muted-light);
+      --emerald: var(--emerald-light);
+      --emerald-hover: var(--emerald-hover-light);
+      --emerald-ink: var(--emerald-ink-light);
+      --amber: var(--amber-light);
+      --coral: var(--coral-light);
       --scroll-track: var(--scroll-track-light);
       --scroll-thumb: var(--scroll-thumb-light);
 
       color-scheme: light dark;
-      accent-color: var(--accent);
+      accent-color: var(--emerald);
       scrollbar-color: var(--scroll-thumb) var(--scroll-track);
       scrollbar-width: thin;
 
       --font-sans: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
-      --font-mono: "JetBrains Mono", ui-monospace, "Cascadia Mono", Consolas, monospace;
+      --font-mono: "JetBrains Mono", ui-monospace, Consolas, monospace;
     }
 
     @media (prefers-color-scheme: dark) {
       :root {
         --bg: var(--bg-dark);
         --surface: var(--surface-dark);
-        --surface-subtle: var(--surface-subtle-dark);
+        --surface-2: var(--surface-2-dark);
         --border: var(--border-dark);
-        --border-strong: var(--border-strong-dark);
+        --border-hi: var(--border-hi-dark);
         --ink: var(--ink-dark);
-        --ink-muted: var(--ink-muted-dark);
-        --accent: var(--accent-dark);
-        --accent-hover: var(--accent-hover-dark);
-        --accent-ink: var(--accent-ink-dark);
+        --muted: var(--muted-dark);
+        --emerald: var(--emerald-dark);
+        --emerald-hover: var(--emerald-hover-dark);
+        --emerald-ink: var(--emerald-ink-dark);
+        --amber: var(--amber-dark);
+        --coral: var(--coral-dark);
         --scroll-track: var(--scroll-track-dark);
         --scroll-thumb: var(--scroll-thumb-dark);
       }
@@ -305,14 +317,16 @@ function renderLandingPage(manifest) {
       :root {
         --bg: light-dark(var(--bg-light), var(--bg-dark));
         --surface: light-dark(var(--surface-light), var(--surface-dark));
-        --surface-subtle: light-dark(var(--surface-subtle-light), var(--surface-subtle-dark));
+        --surface-2: light-dark(var(--surface-2-light), var(--surface-2-dark));
         --border: light-dark(var(--border-light), var(--border-dark));
-        --border-strong: light-dark(var(--border-strong-light), var(--border-strong-dark));
+        --border-hi: light-dark(var(--border-hi-light), var(--border-hi-dark));
         --ink: light-dark(var(--ink-light), var(--ink-dark));
-        --ink-muted: light-dark(var(--ink-muted-light), var(--ink-muted-dark));
-        --accent: light-dark(var(--accent-light), var(--accent-dark));
-        --accent-hover: light-dark(var(--accent-hover-light), var(--accent-hover-dark));
-        --accent-ink: light-dark(var(--accent-ink-light), var(--accent-ink-dark));
+        --muted: light-dark(var(--muted-light), var(--muted-dark));
+        --emerald: light-dark(var(--emerald-light), var(--emerald-dark));
+        --emerald-hover: light-dark(var(--emerald-hover-light), var(--emerald-hover-dark));
+        --emerald-ink: light-dark(var(--emerald-ink-light), var(--emerald-ink-dark));
+        --amber: light-dark(var(--amber-light), var(--amber-dark));
+        --coral: light-dark(var(--coral-light), var(--coral-dark));
         --scroll-track: light-dark(var(--scroll-track-light), var(--scroll-track-dark));
         --scroll-thumb: light-dark(var(--scroll-thumb-light), var(--scroll-thumb-dark));
       }
@@ -325,11 +339,6 @@ function renderLandingPage(manifest) {
       ::-webkit-scrollbar-thumb { background: var(--scroll-thumb); border-radius: 4px; }
     }
 
-    html {
-      container-type: scroll-state;
-      scroll-behavior: smooth;
-    }
-
     *, *::before, *::after { box-sizing: border-box; }
 
     body {
@@ -338,42 +347,17 @@ function renderLandingPage(manifest) {
       background: var(--bg);
       color: var(--ink);
       font-size: 15px;
-      line-height: 1.55;
+      line-height: 1.5;
       -webkit-font-smoothing: antialiased;
     }
 
-    :target { scroll-margin-top: 72px; }
-
     a { color: inherit; }
 
-    /* Compact single-row sticky navigation bar */
-    .top-bar {
-      position: sticky;
-      top: 0;
-      z-index: 20;
-      height: 56px;
-      background: var(--surface);
-      border-bottom: 1px solid var(--border);
-      transition: transform 180ms ease;
-    }
-
-    @container scroll-state((scrolled: bottom) and (scrollable: top)) {
-      .top-bar { transform: translateY(-100%); }
-    }
-
-    .top-bar.is-hidden:not(:focus-within) {
-      transform: translateY(-100%);
-    }
-
-    .top-bar:focus-within {
-      transform: none;
-    }
-
-    .top-bar-inner {
-      max-width: 1080px;
-      height: 100%;
+    /* Minimal single-row header */
+    .topbar {
+      max-width: 1040px;
       margin: 0 auto;
-      padding: 0 24px;
+      padding: 20px 24px;
       display: flex;
       align-items: center;
       justify-content: space-between;
@@ -385,76 +369,84 @@ function renderLandingPage(manifest) {
       align-items: center;
       gap: 12px;
       text-decoration: none;
-      font-weight: 600;
       font-size: 16px;
+      font-weight: 600;
       letter-spacing: -0.02em;
     }
 
-    .nav-links {
+    .top-right {
       display: flex;
       align-items: center;
-      gap: 20px;
+      gap: 16px;
       font-size: 14px;
-      color: var(--ink-muted);
+      color: var(--muted);
     }
 
-    .nav-links a {
+    .top-right a {
       text-decoration: none;
-      padding: 4px 0;
     }
 
-    .nav-links a:hover,
-    .nav-links a:focus-visible {
+    .top-right a:hover,
+    .top-right a:focus-visible {
       color: var(--ink);
     }
 
-    .ver-tag {
+    .ver-pill {
       font-family: var(--font-mono);
       font-size: 12px;
+      font-weight: 500;
       padding: 4px 8px;
       border-radius: 6px;
-      background: var(--surface-subtle);
+      background: var(--surface);
       border: 1px solid var(--border);
-      color: var(--ink);
+      color: var(--emerald);
     }
 
-    .container {
-      max-width: 1080px;
+    /* Warm color top hairline bar (emerald -> amber -> coral, zero blue/purple) */
+    .accent-bar {
+      height: 3px;
+      background: linear-gradient(90deg, var(--emerald) 0%, var(--amber) 55%, var(--coral) 100%);
+    }
+
+    .wrap {
+      max-width: 1040px;
       margin: 0 auto;
-      padding: 48px 24px 64px;
+      padding: 24px 24px 56px;
+      display: flex;
+      flex-direction: column;
+      gap: 40px;
     }
 
-    /* Two-column asymmetric hero */
+    /* Asymmetric Hero: Left clean CTA, Right live warm motion stage */
     .hero {
       display: grid;
-      grid-template-columns: minmax(0, 1.05fr) minmax(0, 0.95fr);
-      gap: 48px;
+      grid-template-columns: minmax(0, 0.95fr) minmax(0, 1.05fr);
+      gap: 40px;
       align-items: center;
-      margin-bottom: 56px;
     }
 
-    .hero-copy h1 {
-      margin: 0 0 16px;
-      font-size: clamp(32px, 4.2vw, 46px);
+    .hero h1 {
+      margin: 0 0 12px;
+      font-size: clamp(32px, 4.4vw, 48px);
       font-weight: 600;
-      line-height: 1.12;
+      line-height: 1.08;
       letter-spacing: -0.03em;
-      color: var(--ink);
     }
 
-    .hero-lead {
+    .hero h1 .hl { color: var(--emerald); }
+
+    .hero-sub {
       margin: 0 0 24px;
       font-size: 16px;
-      color: var(--ink-muted);
-      max-width: 480px;
+      color: var(--muted);
+      max-width: 420px;
     }
 
-    .hero-actions {
+    .cta-row {
       display: flex;
       flex-wrap: wrap;
-      align-items: center;
       gap: 12px;
-      margin-bottom: 20px;
+      margin-bottom: 16px;
     }
 
     .btn {
@@ -465,7 +457,7 @@ function renderLandingPage(manifest) {
       height: 44px;
       padding: 0 20px;
       border-radius: 8px;
-      border: 1px solid var(--border-strong);
+      border: 1px solid var(--border-hi);
       background: var(--surface);
       color: var(--ink);
       text-decoration: none;
@@ -476,72 +468,147 @@ function renderLandingPage(manifest) {
       transition: background-color 140ms ease, border-color 140ms ease;
     }
 
-    .btn:hover {
-      background: var(--surface-subtle);
-    }
+    .btn:hover { background: var(--surface-2); }
 
     .btn:focus-visible,
     button:focus-visible,
     summary:focus-visible {
-      outline: 2px solid var(--accent);
+      outline: 2px solid var(--emerald);
       outline-offset: 2px;
     }
 
     .btn-primary {
-      background: var(--accent);
-      border-color: var(--accent);
-      color: var(--accent-ink);
+      background: var(--emerald);
+      border-color: var(--emerald);
+      color: var(--emerald-ink);
     }
 
     .btn-primary:hover {
-      background: var(--accent-hover);
-      border-color: var(--accent-hover);
+      background: var(--emerald-hover);
+      border-color: var(--emerald-hover);
     }
 
-    .btn-sm {
-      height: 36px;
-      padding: 0 12px;
-      font-size: 13px;
-      border-radius: 6px;
-    }
-
-    .hero-meta {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 8px 20px;
+    .btn-size {
       font-family: var(--font-mono);
       font-size: 12px;
-      color: var(--ink-muted);
+      opacity: 0.82;
+      font-weight: 500;
     }
 
-    /* Authentic interactive hardware centerpiece (dark studio frame) */
-    .stage-preview {
-      color-scheme: dark;
-      background: #10151b;
-      border: 1px solid #263340;
-      border-radius: 8px;
-      padding: 16px;
-      color: #eef2f6;
+    /* Compact expandable SHA-256 verification right under hero CTA */
+    details.sha-mini {
+      margin-top: 4px;
     }
 
-    .stage-toolbar {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 12px;
-      padding-bottom: 12px;
-      margin-bottom: 12px;
-      border-bottom: 1px solid #222e3a;
-      flex-wrap: wrap;
-    }
-
-    .stage-id {
+    details.sha-mini > summary {
+      list-style: none;
       display: inline-flex;
       align-items: center;
       gap: 8px;
       font-family: var(--font-mono);
       font-size: 12px;
-      color: #cbd5e1;
+      color: var(--muted);
+      cursor: pointer;
+      user-select: none;
+    }
+
+    details.sha-mini > summary::-webkit-details-marker { display: none; }
+
+    details.sha-mini > summary::before {
+      content: "";
+      inline-size: 10px;
+      block-size: 10px;
+      background-color: currentColor;
+      -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M2.5 4.25 6 7.75l3.5-3.5' fill='none' stroke='%23000' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") no-repeat center / contain;
+      mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M2.5 4.25 6 7.75l3.5-3.5' fill='none' stroke='%23000' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") no-repeat center / contain;
+      rotate: -90deg;
+    }
+
+    details.sha-mini[open] > summary::before { rotate: 0deg; }
+
+    @media (prefers-reduced-motion: no-preference) {
+      details.sha-mini > summary::before { transition: rotate 160ms ease; }
+      details.sha-mini::details-content {
+        transition: block-size 200ms ease, content-visibility 200ms ease;
+        transition-behavior: allow-discrete;
+      }
+    }
+
+    details.sha-mini::details-content {
+      interpolate-size: allow-keywords;
+      overflow: clip;
+      contain: layout;
+    }
+
+    details.sha-mini:not([open])::details-content { block-size: 0; }
+
+    .sha-grid {
+      margin-top: 12px;
+      padding: 12px;
+      border-radius: 8px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+    }
+
+    .sha-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .sha-val {
+      color: var(--muted);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .copy-btn {
+      flex-shrink: 0;
+      padding: 4px 8px;
+      border-radius: 4px;
+      border: 1px solid var(--border-hi);
+      background: var(--surface-2);
+      color: var(--ink);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      cursor: pointer;
+    }
+
+    /* ================= LIVE MOTION GRAPHICS STAGE (WARM DARK STUDIO) ================= */
+    .motion-stage {
+      color-scheme: dark;
+      background: #131210;
+      border: 1px solid #2e2a25;
+      border-radius: 8px;
+      padding: 16px;
+      color: #f5f2eb;
+      position: relative;
+      overflow: hidden;
+    }
+
+    .stage-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 16px;
+      flex-wrap: wrap;
+    }
+
+    .stage-status {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: #e6e0d5;
     }
 
     .live-dot {
@@ -549,22 +616,27 @@ function renderLandingPage(manifest) {
       height: 8px;
       border-radius: 50%;
       background: #10b981;
-      flex-shrink: 0;
     }
 
-    .mode-switch {
+    .stage-controls {
       display: inline-flex;
-      gap: 4px;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .seg-group {
+      display: inline-flex;
       padding: 2px;
       border-radius: 6px;
-      background: #0a0e12;
-      border: 1px solid #222e3a;
+      background: #0c0b0a;
+      border: 1px solid #2b2722;
+      gap: 2px;
     }
 
-    .mode-btn {
+    .seg-btn {
       border: 0;
       background: transparent;
-      color: #8e9ead;
+      color: #9e9689;
       font-family: var(--font-mono);
       font-size: 11px;
       padding: 4px 8px;
@@ -572,781 +644,522 @@ function renderLandingPage(manifest) {
       cursor: pointer;
     }
 
-    .mode-btn[aria-pressed="true"] {
-      background: #1b252f;
-      color: #f0f4f8;
+    .seg-btn[aria-pressed="true"] {
+      background: #23201c;
+      color: #f5f2eb;
     }
 
-    .device-pair {
+    .motion-toggle {
+      border: 1px solid #2e2a25;
+      background: #1b1916;
+      color: #c9c1b4;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      padding: 4px 8px;
+      border-radius: 6px;
+      cursor: pointer;
+    }
+
+    .stage-svg {
+      display: block;
+      width: 100%;
+      height: auto;
+    }
+
+    /* Compositor-friendly CSS motion graphics (opt-in via prefers-reduced-motion: no-preference) */
+    @keyframes packetFlow {
+      0% { transform: translateX(0px); opacity: 0; }
+      15% { opacity: 1; }
+      85% { opacity: 1; }
+      100% { transform: translateX(96px); opacity: 0; }
+    }
+
+    @keyframes ringBreath {
+      0%, 100% { transform: scale(1); opacity: 0.72; }
+      50% { transform: scale(1.16); opacity: 0.22; }
+    }
+
+    @keyframes barWave {
+      0%, 100% { transform: scaleY(0.32); }
+      50% { transform: scaleY(1); }
+    }
+
+    .pkt, .ring-pulse, .wave-bar {
+      transform-box: fill-box;
+      transform-origin: center;
+    }
+
+    .wave-bar {
+      transform-origin: center bottom;
+    }
+
+    @media (prefers-reduced-motion: no-preference) {
+      .motion-stage:not([data-paused="true"]) .pkt-1 { animation: packetFlow 1.8s linear infinite; }
+      .motion-stage:not([data-paused="true"]) .pkt-2 { animation: packetFlow 1.8s linear 0.6s infinite; }
+      .motion-stage:not([data-paused="true"]) .pkt-3 { animation: packetFlow 1.8s linear 1.2s infinite; }
+      .motion-stage:not([data-paused="true"]) .ring-pulse { animation: ringBreath 2.6s ease-in-out infinite; }
+      .motion-stage:not([data-paused="true"]) .w1 { animation: barWave 1.1s ease-in-out 0.00s infinite; }
+      .motion-stage:not([data-paused="true"]) .w2 { animation: barWave 0.9s ease-in-out 0.15s infinite; }
+      .motion-stage:not([data-paused="true"]) .w3 { animation: barWave 1.2s ease-in-out 0.30s infinite; }
+      .motion-stage:not([data-paused="true"]) .w4 { animation: barWave 0.85s ease-in-out 0.10s infinite; }
+      .motion-stage:not([data-paused="true"]) .w5 { animation: barWave 1.05s ease-in-out 0.25s infinite; }
+      .motion-stage:not([data-paused="true"]) .w6 { animation: barWave 0.95s ease-in-out 0.40s infinite; }
+      .motion-stage:not([data-paused="true"]) .w7 { animation: barWave 1.15s ease-in-out 0.20s infinite; }
+    }
+
+    /* ================= LOWER BAND: RESOURCE BENCHMARK + v1.0.4 IMPROVEMENTS ================= */
+    .lower-grid {
       display: grid;
-      grid-template-columns: minmax(0, 1.55fr) minmax(0, 0.85fr);
-      gap: 12px;
+      grid-template-columns: minmax(0, 1.2fr) minmax(0, 0.8fr);
+      gap: 20px;
       align-items: stretch;
     }
 
-    .mini-pc {
-      background: #0b0f13;
-      border: 1px solid #23303d;
-      border-radius: 6px;
-      padding: 12px;
-      display: flex;
-      flex-direction: column;
-      gap: 8px;
-    }
-
-    .mini-bar {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      font-family: var(--font-mono);
-      font-size: 11px;
-      color: #8e9ead;
-    }
-
-    .mini-chip {
-      color: #34d399;
-      font-weight: 500;
-    }
-
-    .mini-feed {
-      position: relative;
-      height: 152px;
-      border-radius: 6px;
-      background: #141c24;
-      border: 1px solid #253240;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      overflow: hidden;
-    }
-
-    .feed-frame {
-      width: 100%;
-      height: 100%;
-      background: linear-gradient(155deg, #1b2834 0%, #121a22 55%, #0e161d 100%);
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      justify-content: center;
-      gap: 8px;
-      transition: width 180ms ease;
-    }
-
-    .stage-preview[data-orient="portrait"] .feed-frame {
-      width: 84px;
-      border-left: 1px solid #2a3948;
-      border-right: 1px solid #2a3948;
-    }
-
-    .feed-badge {
-      position: absolute;
-      top: 8px;
-      left: 8px;
-      padding: 2px 6px;
-      border-radius: 4px;
-      background: rgba(11, 15, 19, 0.85);
-      border: 1px solid #293847;
-      font-family: var(--font-mono);
-      font-size: 10px;
-      color: #cbd5e1;
-    }
-
-    .mini-vu {
-      display: grid;
-      grid-template-columns: repeat(16, 1fr);
-      gap: 3px;
-      height: 8px;
-    }
-
-    .mini-vu span {
-      border-radius: 1px;
-      background: #1d2630;
-    }
-
-    .mini-vu span.on { background: #10b981; }
-    .mini-vu span.warn { background: #d97706; }
-
-    .mini-phone {
-      background: #0b0f13;
-      border: 1px solid #2a3846;
-      border-radius: 8px;
-      padding: 10px;
-      display: flex;
-      flex-direction: column;
-      justify-content: space-between;
-      gap: 8px;
-    }
-
-    .mini-phone-vf {
-      flex: 1;
-      min-height: 112px;
-      border-radius: 6px;
-      background: #141c24;
-      border: 1px solid #253240;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      font-family: var(--font-mono);
-      font-size: 11px;
-      color: #9fb0c0;
-    }
-
-    .mini-phone-btns {
-      display: grid;
-      grid-template-columns: repeat(3, 1fr);
-      gap: 4px;
-    }
-
-    .mini-phone-btns span {
-      text-align: center;
-      font-size: 10px;
-      padding: 4px 2px;
-      border-radius: 4px;
-      background: #151e27;
-      border: 1px solid #253240;
-      color: #cbd5e1;
-    }
-
-    .stage-foot {
-      margin-top: 12px;
-      padding-top: 12px;
-      border-top: 1px solid #222e3a;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 12px;
-      font-family: var(--font-mono);
-      font-size: 11px;
-      color: #8e9ead;
-      flex-wrap: wrap;
-    }
-
-    /* Section headings */
-    .section {
-      margin-bottom: 48px;
-    }
-
-    .section-head {
-      display: flex;
-      align-items: baseline;
-      justify-content: space-between;
-      gap: 16px;
-      margin-bottom: 20px;
-      flex-wrap: wrap;
-    }
-
-    .section h2 {
-      margin: 0;
-      font-size: 22px;
-      font-weight: 600;
-      letter-spacing: -0.02em;
-    }
-
-    .section-note {
-      font-size: 14px;
-      color: var(--ink-muted);
-      margin: 0;
-    }
-
-    /* Download cards */
-    .dl-grid {
-      display: grid;
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-      gap: 20px;
-    }
-
-    .card {
+    .panel {
       background: var(--surface);
       border: 1px solid var(--border);
       border-radius: 8px;
-      padding: 24px;
+      padding: 20px 24px;
       display: flex;
       flex-direction: column;
       gap: 16px;
     }
 
-    .card-top {
+    .panel-head {
       display: flex;
-      align-items: flex-start;
+      align-items: baseline;
       justify-content: space-between;
       gap: 12px;
     }
 
-    .card h3 {
-      margin: 0 0 4px;
-      font-size: 18px;
+    .panel h2 {
+      margin: 0;
+      font-size: 16px;
       font-weight: 600;
       letter-spacing: -0.015em;
     }
 
-    .card-sub {
-      margin: 0;
-      font-size: 14px;
-      color: var(--ink-muted);
+    .panel-tag {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--muted);
     }
 
-    .file-meta {
+    /* Resource Benchmark Bars */
+    .bench-list {
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .bench-row {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .bench-top {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 12px;
+      font-size: 13px;
+    }
+
+    .bench-name {
+      font-weight: 500;
+      color: var(--ink);
+    }
+
+    .bench-nums {
       font-family: var(--font-mono);
       font-size: 12px;
-      color: var(--ink-muted);
-      padding: 4px 8px;
-      border-radius: 6px;
-      background: var(--surface-subtle);
-      border: 1px solid var(--border);
-      white-space: nowrap;
+      color: var(--muted);
     }
 
-    .spec-list {
+    .bench-nums strong {
+      color: var(--ink);
+      font-weight: 600;
+    }
+
+    .bar-track {
+      height: 8px;
+      border-radius: 4px;
+      background: var(--surface-2);
+      overflow: hidden;
+    }
+
+    .bar-fill {
+      height: 100%;
+      border-radius: 4px;
+      transform-origin: left center;
+    }
+
+    .bar-emerald { background: var(--emerald); width: 12%; }
+    .bar-amber { background: var(--amber); width: 26%; }
+    .bar-coral { background: var(--coral); width: 42%; }
+
+    @keyframes barGrow {
+      from { transform: scaleX(0); }
+      to { transform: scaleX(1); }
+    }
+
+    @media (prefers-reduced-motion: no-preference) {
+      .bar-fill { animation: barGrow 700ms cubic-bezier(0.22, 1, 0.36, 1) both; }
+      .bar-amber { animation-delay: 120ms; }
+      .bar-coral { animation-delay: 240ms; }
+    }
+
+    .bench-foot {
+      margin-top: auto;
+      display: flex;
+      gap: 16px;
+      flex-wrap: wrap;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--muted);
+    }
+
+    /* Compact Improvements List */
+    .imp-list {
       margin: 0;
       padding: 0;
       list-style: none;
       display: flex;
       flex-direction: column;
-      gap: 8px;
-      font-size: 14px;
-      color: var(--ink-muted);
-    }
-
-    .spec-list li {
-      display: flex;
-      align-items: baseline;
-      gap: 8px;
-    }
-
-    .spec-list li::before {
-      content: "";
-      width: 6px;
-      height: 6px;
-      border-radius: 50%;
-      background: var(--accent);
-      flex-shrink: 0;
-      transform: translateY(-2px);
-    }
-
-    .card-actions {
-      display: flex;
-      align-items: center;
       gap: 12px;
-      margin-top: auto;
-      padding-top: 4px;
-    }
-
-    /* Native details disclosure for SHA-256 checksums (content-first-noise-reduction + accordion) */
-    details.checksum {
-      border-top: 1px solid var(--border);
-      padding-top: 12px;
-    }
-
-    details.checksum > summary {
-      list-style: none;
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      font-size: 13px;
-      font-weight: 500;
-      color: var(--ink-muted);
-      cursor: pointer;
-      user-select: none;
-    }
-
-    details.checksum > summary::-webkit-details-marker { display: none; }
-
-    details.checksum > summary::before {
-      content: "";
-      inline-size: 12px;
-      block-size: 12px;
-      flex-shrink: 0;
-      background-color: currentColor;
-      -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M2.5 4.25 6 7.75l3.5-3.5' fill='none' stroke='%23000' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") no-repeat center / contain;
-      mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12'%3E%3Cpath d='M2.5 4.25 6 7.75l3.5-3.5' fill='none' stroke='%23000' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") no-repeat center / contain;
-      rotate: -90deg;
-    }
-
-    details.checksum[open] > summary::before {
-      rotate: 0deg;
-    }
-
-    @media (prefers-reduced-motion: no-preference) {
-      details.checksum > summary::before {
-        transition: rotate 180ms ease;
-      }
-      details.checksum::details-content {
-        transition: block-size 220ms ease, content-visibility 220ms ease;
-        transition-behavior: allow-discrete;
-      }
-    }
-
-    details.checksum::details-content {
-      interpolate-size: allow-keywords;
-      overflow: clip;
-      contain: layout;
-    }
-
-    details.checksum:not([open])::details-content {
-      block-size: 0;
-    }
-
-    .sha-panel {
-      margin-top: 12px;
-      padding: 12px;
-      border-radius: 6px;
-      background: var(--surface-subtle);
-      border: 1px solid var(--border);
-      display: flex;
-      flex-direction: column;
-      gap: 8px;
-    }
-
-    .sha-code {
-      font-family: var(--font-mono);
-      font-size: 11px;
-      color: var(--ink);
-      word-break: break-all;
-      line-height: 1.45;
-    }
-
-    /* Setup flow strip (horizontal row) */
-    .steps-grid {
-      display: grid;
-      grid-template-columns: repeat(3, minmax(0, 1fr));
-      gap: 16px;
-    }
-
-    .step-item {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 20px;
-    }
-
-    .step-num {
-      font-family: var(--font-mono);
-      font-size: 12px;
-      font-weight: 600;
-      color: var(--accent);
-      margin-bottom: 8px;
-    }
-
-    .step-item h3 {
-      margin: 0 0 8px;
-      font-size: 15px;
-      font-weight: 600;
-    }
-
-    .step-item p {
-      margin: 0;
       font-size: 14px;
-      color: var(--ink-muted);
+      color: var(--muted);
     }
 
-    /* Technical specification table */
-    .spec-table-wrap {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      overflow-x: auto;
-    }
-
-    table.specs {
-      width: 100%;
-      border-collapse: collapse;
-      font-size: 14px;
-      text-align: left;
-    }
-
-    table.specs th,
-    table.specs td {
-      padding: 12px 16px;
-      border-bottom: 1px solid var(--border);
-    }
-
-    table.specs tr:last-child th,
-    table.specs tr:last-child td {
-      border-bottom: 0;
-    }
-
-    table.specs th {
-      width: 240px;
-      font-weight: 500;
-      color: var(--ink-muted);
-      background: var(--surface-subtle);
-    }
-
-    table.specs td {
-      color: var(--ink);
-    }
-
-    .mono { font-family: var(--font-mono); font-size: 13px; }
-
-    .notes-box {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 16px 20px;
-      font-size: 14px;
-      color: var(--ink-muted);
+    .imp-list li {
       display: flex;
       align-items: baseline;
-      justify-content: space-between;
-      gap: 16px;
-      flex-wrap: wrap;
+      gap: 10px;
     }
 
-    .notes-box strong { color: var(--ink); }
+    .imp-list li::before {
+      content: "";
+      width: 7px;
+      height: 7px;
+      border-radius: 2px;
+      background: var(--amber);
+      flex-shrink: 0;
+      transform: translateY(-1px);
+    }
+
+    .imp-list li:first-child::before { background: var(--emerald); }
+    .imp-list li:last-child::before { background: var(--coral); }
+
+    .imp-link {
+      margin-top: auto;
+      font-size: 13px;
+      color: var(--ink);
+      text-decoration: none;
+      border-bottom: 1px solid var(--border-hi);
+      width: fit-content;
+    }
+
+    .imp-link:hover { border-color: var(--emerald); color: var(--emerald); }
 
     footer {
       border-top: 1px solid var(--border);
-      padding-top: 24px;
+      padding-top: 20px;
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 16px;
       flex-wrap: wrap;
       font-size: 13px;
-      color: var(--ink-muted);
+      color: var(--muted);
     }
 
     .foot-links {
       display: flex;
-      gap: 20px;
+      gap: 16px;
       flex-wrap: wrap;
     }
 
     .foot-links a {
       text-decoration: none;
-      border-bottom: 1px solid var(--border);
     }
 
-    .foot-links a:hover {
-      color: var(--ink);
-      border-color: var(--ink);
-    }
+    .foot-links a:hover { color: var(--ink); }
 
     @media (max-width: 860px) {
-      .hero { grid-template-columns: 1fr; gap: 32px; }
-      .dl-grid { grid-template-columns: 1fr; }
-      .steps-grid { grid-template-columns: 1fr; }
-      .nav-links a.hide-sm { display: none; }
+      .hero, .lower-grid { grid-template-columns: 1fr; gap: 24px; }
     }
 
     @media (max-width: 520px) {
-      .container { padding: 32px 16px 48px; }
-      .device-pair { grid-template-columns: 1fr; }
-      table.specs th { width: auto; }
+      .topbar { padding: 16px; }
+      .wrap { padding: 16px 16px 40px; gap: 28px; }
     }
   </style>
 </head>
 <body>
-  <header class="top-bar">
-    <div class="top-bar-inner">
-      <a class="brand" href="/">
-        <svg width="28" height="28" viewBox="0 0 32 32" fill="none" aria-hidden="true">
-          <rect x="1.5" y="1.5" width="29" height="29" rx="7.5" fill="#13181D" stroke="#26313B" stroke-width="1" />
-          <circle cx="13.8" cy="16" r="6.3" stroke="#F3F6F8" stroke-width="2.1" />
-          <circle cx="13.8" cy="16" r="2.2" fill="#10B981" />
-          <path d="M 22.3 12.1 A 5.7 5.7 0 0 1 22.3 19.9" stroke="#10B981" stroke-width="1.9" stroke-linecap="round" />
-          <path d="M 24.9 9.8 A 9 9 0 0 1 24.9 22.2" stroke="#10B981" stroke-opacity="0.48" stroke-width="1.7" stroke-linecap="round" />
-        </svg>
-        <span>CamSpeak</span>
-      </a>
-      <nav class="nav-links" aria-label="Primary navigation">
-        <a href="#downloads">Downloads</a>
-        <a href="#setup" class="hide-sm">Setup</a>
-        <a href="#specs" class="hide-sm">Specifications</a>
-        <a href="${GITHUB_REPO_URL}" rel="noopener">GitHub</a>
-        <span class="ver-tag">v${ver}</span>
-      </nav>
+  <div class="accent-bar" aria-hidden="true"></div>
+
+  <header class="topbar">
+    <a class="brand" href="/">
+      <svg width="28" height="28" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+        <rect x="1.5" y="1.5" width="29" height="29" rx="7.5" fill="#141311" stroke="#2e2a25" stroke-width="1" />
+        <circle cx="13.8" cy="16" r="6.3" stroke="#f5f2eb" stroke-width="2.1" />
+        <circle cx="13.8" cy="16" r="2.2" fill="#10b981" />
+        <path d="M 22.3 12.1 A 5.7 5.7 0 0 1 22.3 19.9" stroke="#f59e0b" stroke-width="1.9" stroke-linecap="round" />
+        <path d="M 24.9 9.8 A 9 9 0 0 1 24.9 22.2" stroke="#f97316" stroke-opacity="0.72" stroke-width="1.7" stroke-linecap="round" />
+      </svg>
+      <span>CamSpeak</span>
+    </a>
+    <div class="top-right">
+      <a href="${GITHUB_REPO_URL}" rel="noopener">GitHub</a>
+      <span class="ver-pill">v${ver}</span>
     </div>
   </header>
 
-  <main class="container">
+  <main class="wrap">
     <section class="hero">
-      <div class="hero-copy">
-        <h1>Use your Android phone as a native Windows 11 webcam and microphone.</h1>
-        <p class="hero-lead">
-          Pure Rust virtual camera and 48 kHz audio bridge over USB or local Wi-Fi.
-          End-to-end encrypted with X25519 and ChaCha20-Poly1305, using 8.7 MB RAM while idle in your System Tray.
+      <div>
+        <h1>Your phone.<br><span class="hl">Windows 11 webcam.</span></h1>
+        <p class="hero-sub">
+          Encrypted USB and Wi-Fi camera plus 48 kHz microphone. Built in Rust, free, and open source.
         </p>
-        <div class="hero-actions">
-          <a class="btn btn-primary" id="hero-win-cta" href="/download/windows">Download for Windows 11 (${winSize})</a>
-          <a class="btn" id="hero-and-cta" href="/download/android">Download Android APK (${apkSize})</a>
+
+        <div class="cta-row">
+          <a class="btn btn-primary" id="cta-win" href="/download/windows">
+            <span>Windows 11</span>
+            <span class="btn-size">${winSize}</span>
+          </a>
+          <a class="btn" id="cta-and" href="/download/android">
+            <span>Android APK</span>
+            <span class="btn-size">${apkSize}</span>
+          </a>
         </div>
-        <div class="hero-meta">
-          <span>Release v${ver}</span>
-          <span>${releasedDate}</span>
-          <span>MIT Open Source</span>
-          <span>Zero cloud relay</span>
-        </div>
+
+        <details class="sha-mini">
+          <summary>SHA-256 checksums</summary>
+          <div class="sha-grid">
+            <div class="sha-row">
+              <span class="sha-val" title="${winSha}">WIN · ${winName} · ${winSha}</span>
+              <button type="button" class="copy-btn" data-hash="${winSha}">Copy</button>
+            </div>
+            <div class="sha-row">
+              <span class="sha-val" title="${apkSha}">APK · ${apkName} · ${apkSha}</span>
+              <button type="button" class="copy-btn" data-hash="${apkSha}">Copy</button>
+            </div>
+          </div>
+        </details>
       </div>
 
-      <!-- Interactive architectural preview of Windows 11 + Android link -->
-      <div class="stage-preview" id="stage-preview" data-orient="landscape">
-        <div class="stage-toolbar">
-          <span class="stage-id"><span class="live-dot"></span><span id="stage-link-label">USB Tunnel · 1 ms · E2EE</span></span>
-          <div class="mode-switch" role="group" aria-label="Preview mode controls">
-            <button type="button" class="mode-btn" id="btn-mode-usb" aria-pressed="true">USB</button>
-            <button type="button" class="mode-btn" id="btn-mode-wifi" aria-pressed="false">Wi-Fi</button>
-            <button type="button" class="mode-btn" id="btn-orient-169" aria-pressed="true">16:9</button>
-            <button type="button" class="mode-btn" id="btn-orient-916" aria-pressed="false">9:16</button>
+      <!-- Animated Warm-Palette Hardware Signal Graphic -->
+      <div class="motion-stage" id="motion-stage" data-paused="false">
+        <div class="stage-top">
+          <span class="stage-status"><span class="live-dot"></span><span id="link-text">USB · 1 ms · E2EE</span></span>
+          <div class="stage-controls">
+            <div class="seg-group" role="group" aria-label="Transport preview">
+              <button type="button" class="seg-btn" id="m-usb" aria-pressed="true">USB</button>
+              <button type="button" class="seg-btn" id="m-wifi" aria-pressed="false">Wi-Fi</button>
+            </div>
+            <div class="seg-group" role="group" aria-label="Aspect preview">
+              <button type="button" class="seg-btn" id="m-169" aria-pressed="true">16:9</button>
+              <button type="button" class="seg-btn" id="m-916" aria-pressed="false">9:16</button>
+            </div>
+            <button type="button" class="motion-toggle" id="btn-pause-motion">Pause</button>
           </div>
         </div>
 
-        <div class="device-pair">
-          <div class="mini-pc">
-            <div class="mini-bar">
-              <span class="mini-chip">Windows 11 FrameServer</span>
-              <span id="mini-res">1920x1080 · 30 fps</span>
-            </div>
-            <div class="mini-feed">
-              <span class="feed-badge">E2EE X25519</span>
-              <div class="feed-frame">
-                <svg width="36" height="36" viewBox="0 0 32 32" fill="none" aria-hidden="true">
-                  <circle cx="13.8" cy="16" r="6.3" stroke="#F3F6F8" stroke-width="2" />
-                  <circle cx="13.8" cy="16" r="2.2" fill="#10B981" />
-                  <path d="M 22.3 12.1 A 5.7 5.7 0 0 1 22.3 19.9" stroke="#10B981" stroke-width="1.8" stroke-linecap="round" />
-                </svg>
-                <span style="font-family:var(--font-mono);font-size:11px;color:#9fb0c0;" id="mini-orient-lbl">Horizontal 16:9</span>
-              </div>
-            </div>
-            <div class="mini-vu" aria-label="Simulated microphone level meter">
-              <span class="on"></span><span class="on"></span><span class="on"></span><span class="on"></span>
-              <span class="on"></span><span class="on"></span><span class="on"></span><span class="on"></span>
-              <span class="on"></span><span class="on"></span><span class="warn"></span><span></span>
-              <span></span><span></span><span></span><span></span>
-            </div>
-          </div>
+        <svg class="stage-svg" viewBox="0 0 520 244" fill="none" role="img" aria-label="Animated encrypted stream from Android phone to Windows 11 virtual camera">
+          <defs>
+            <linearGradient id="warmStream" x1="0%" y1="0%" x2="100%" y2="0%">
+              <stop offset="0%" stop-color="#f97316"/>
+              <stop offset="50%" stop-color="#f59e0b"/>
+              <stop offset="100%" stop-color="#10b981"/>
+            </linearGradient>
+          </defs>
 
-          <div class="mini-phone">
-            <div class="mini-bar">
-              <span>Android</span>
-              <span class="mini-chip" id="mini-phone-mode">USB</span>
-            </div>
-            <div class="mini-phone-vf" id="mini-phone-vf">16:9 Live</div>
-            <div class="mini-phone-btns">
-              <span>Switch</span>
-              <span>Cam: On</span>
-              <span>Mic: On</span>
-            </div>
-          </div>
-        </div>
+          <!-- Android Device (Left) -->
+          <rect x="14" y="22" width="118" height="200" rx="18" fill="#0d0c0b" stroke="#3b352d" stroke-width="1.5"/>
+          <rect x="23" y="34" width="100" height="176" rx="10" fill="#181613" stroke="#2a2620"/>
+          <rect x="57" y="40" width="32" height="3" rx="1.5" fill="#3a342c"/>
+          <!-- Phone live viewfinder -->
+          <rect id="svg-phone-vf" x="31" y="54" width="84" height="72" rx="6" fill="#100f0d" stroke="#2f2b25"/>
+          <circle class="ring-pulse" cx="73" cy="90" r="19" stroke="#f59e0b" stroke-width="1.2"/>
+          <circle cx="73" cy="90" r="11" stroke="#f5f2eb" stroke-width="2"/>
+          <circle cx="73" cy="90" r="4" fill="#10b981"/>
+          <text x="73" y="146" text-anchor="middle" fill="#a69e90" font-family="JetBrains Mono, monospace" font-size="9.5" id="svg-phone-lbl">ANDROID · USB</text>
+          <!-- Phone mini control pills -->
+          <rect x="31" y="158" width="26" height="16" rx="4" fill="#23201b"/>
+          <rect x="60" y="158" width="26" height="16" rx="4" fill="#142921" stroke="#10b981" stroke-width="0.8"/>
+          <rect x="89" y="158" width="26" height="16" rx="4" fill="#2b2113" stroke="#f59e0b" stroke-width="0.8"/>
+          <text x="73" y="196" text-anchor="middle" fill="#6f685d" font-family="JetBrains Mono, monospace" font-size="8.5">H.264 · 48kHz</text>
 
-        <div class="stage-foot">
-          <span>Google Meet · Zoom · Discord · OBS</span>
-          <span>Tray idle: 8.7 MB RAM · 0.0% CPU</span>
-        </div>
+          <!-- Animated Encrypted Tunnel Bridge (Center) -->
+          <line x1="138" y1="114" x2="236" y2="114" stroke="#2d2923" stroke-width="2" stroke-dasharray="4 4"/>
+          <line x1="138" y1="114" x2="236" y2="114" stroke="url(#warmStream)" stroke-width="2" stroke-opacity="0.45"/>
+          <circle class="pkt pkt-1" cx="140" cy="114" r="4.5" fill="#10b981"/>
+          <circle class="pkt pkt-2" cx="140" cy="114" r="4" fill="#f59e0b"/>
+          <circle class="pkt pkt-3" cx="140" cy="114" r="4" fill="#f97316"/>
+          <rect x="150" y="76" width="76" height="22" rx="6" fill="#1b1916" stroke="#363029"/>
+          <text x="188" y="90.5" text-anchor="middle" fill="#f59e0b" font-family="JetBrains Mono, monospace" font-size="9.5" id="svg-tunnel-lbl">1 ms USB</text>
+          <text x="188" y="138" text-anchor="middle" fill="#8b8377" font-family="JetBrains Mono, monospace" font-size="8.5">X25519 AEAD</text>
+
+          <!-- Windows 11 Virtual Camera Monitor (Right) -->
+          <rect x="242" y="22" width="264" height="172" rx="10" fill="#0d0c0b" stroke="#3b352d" stroke-width="1.5"/>
+          <rect x="252" y="34" width="244" height="118" rx="6" fill="#171512" stroke="#2c2822"/>
+          <!-- Active framing box (switches 16:9 <-> 9:16) -->
+          <rect id="svg-pc-frame" x="260" y="42" width="228" height="102" rx="5" fill="#1f1c18" stroke="#10b981" stroke-width="1.2"/>
+          <circle cx="374" cy="93" r="18" stroke="#f5f2eb" stroke-width="2.2"/>
+          <circle cx="374" cy="93" r="6" fill="#10b981"/>
+          <path d="M 400 81 A 16 16 0 0 1 400 105" stroke="#f59e0b" stroke-width="2.2" stroke-linecap="round"/>
+          <path d="M 408 74 A 24 24 0 0 1 408 112" stroke="#f97316" stroke-width="2" stroke-linecap="round" opacity="0.8"/>
+          <text x="268" y="56" fill="#10b981" font-family="JetBrains Mono, monospace" font-size="9" id="svg-pc-res">1920x1080 · 16:9</text>
+
+          <!-- Animated live audio waveform bars on PC bottom strip -->
+          <rect x="252" y="160" width="244" height="24" rx="5" fill="#171512" stroke="#2c2822"/>
+          <text x="262" y="175" fill="#a69e90" font-family="JetBrains Mono, monospace" font-size="9">MIC LIVE</text>
+          <g transform="translate(324, 165)">
+            <rect class="wave-bar w1" x="0" y="0" width="6" height="14" rx="2" fill="#10b981"/>
+            <rect class="wave-bar w2" x="10" y="0" width="6" height="14" rx="2" fill="#10b981"/>
+            <rect class="wave-bar w3" x="20" y="0" width="6" height="14" rx="2" fill="#10b981"/>
+            <rect class="wave-bar w4" x="30" y="0" width="6" height="14" rx="2" fill="#f59e0b"/>
+            <rect class="wave-bar w5" x="40" y="0" width="6" height="14" rx="2" fill="#f59e0b"/>
+            <rect class="wave-bar w6" x="50" y="0" width="6" height="14" rx="2" fill="#f97316"/>
+            <rect class="wave-bar w7" x="60" y="0" width="6" height="14" rx="2" fill="#10b981"/>
+          </g>
+          <text x="488" y="175" text-anchor="end" fill="#10b981" font-family="JetBrains Mono, monospace" font-size="9">WIN 11</text>
+
+          <!-- Monitor stand -->
+          <rect x="352" y="194" width="44" height="14" rx="2" fill="#26231e"/>
+          <rect x="328" y="208" width="92" height="6" rx="3" fill="#36312a"/>
+        </svg>
       </div>
     </section>
 
-    <section class="section" id="downloads">
-      <div class="section-head">
-        <h2>Downloads</h2>
-        <p class="section-note">Served over HTTPS through Cloudflare with verified SHA-256 digests.</p>
-      </div>
-
-      <div class="dl-grid">
-        <article class="card">
-          <div class="card-top">
-            <div>
-              <h3>Windows 11 x64 Installer</h3>
-              <p class="card-sub">${winName}</p>
-            </div>
-            <span class="file-meta">${winSize}</span>
-          </div>
-          <ul class="spec-list">
-            <li>Registers native Windows 11 FrameServer virtual camera COM driver</li>
-            <li>Bundles WHQL-signed VB-CABLE 48 kHz virtual microphone and ADB tools</li>
-            <li>Suspends WebView2 when hidden to System Tray for 8.7 MB idle RAM</li>
-          </ul>
-          <div class="card-actions">
-            <a class="btn btn-primary" href="/download/windows">Download Windows installer</a>
-          </div>
-          <details class="checksum">
-            <summary>Verify SHA-256 checksum</summary>
-            <div class="sha-panel">
-              <div class="sha-code" id="sha-win">${winSha}</div>
-              <div>
-                <button type="button" class="btn btn-sm" data-copy="sha-win">Copy SHA-256</button>
-              </div>
-            </div>
-          </details>
-        </article>
-
-        <article class="card">
-          <div class="card-top">
-            <div>
-              <h3>Android Universal APK</h3>
-              <p class="card-sub">${apkName}</p>
-            </div>
-            <span class="file-meta">${apkSize}</span>
-          </div>
-          <ul class="spec-list">
-            <li>Supports Android 8.0+ across arm64-v8a, armeabi-v7a, and x86_64 devices</li>
-            <li>Auto-detects USB cable tunnel or pairs once over Wi-Fi with QR code</li>
-            <li>Adaptive 9:16 vertical and 16:9 horizontal preview with front and back switch</li>
-          </ul>
-          <div class="card-actions">
-            <a class="btn" href="/download/android">Download Android APK</a>
-          </div>
-          <details class="checksum">
-            <summary>Verify SHA-256 checksum</summary>
-            <div class="sha-panel">
-              <div class="sha-code" id="sha-apk">${apkSha}</div>
-              <div>
-                <button type="button" class="btn btn-sm" data-copy="sha-apk">Copy SHA-256</button>
-              </div>
-            </div>
-          </details>
-        </article>
-      </div>
-    </section>
-
-    <section class="section" id="setup">
-      <div class="section-head">
-        <h2>Three-step setup</h2>
-        <p class="section-note">Pair once. After that, opening a video call wakes your camera automatically.</p>
-      </div>
-      <div class="steps-grid">
-        <div class="step-item">
-          <div class="step-num">01</div>
-          <h3>Install on Windows 11</h3>
-          <p>Run the installer once. It stops older instances cleanly, registers CamSpeak Camera, sets up VB-CABLE, and enables quiet tray startup.</p>
+    <section class="lower-grid">
+      <div class="panel">
+        <div class="panel-head">
+          <h2>Resource benchmark</h2>
+          <span class="panel-tag">Windows 11 · Ryzen 7 5700X</span>
         </div>
-        <div class="step-item">
-          <div class="step-num">02</div>
-          <h3>Install on Android</h3>
-          <p>Open the APK on your phone, allow camera and microphone permissions, and connect over USB or scan the Wi-Fi pairing QR code.</p>
+        <div class="bench-list">
+          <div class="bench-row">
+            <div class="bench-top">
+              <span class="bench-name">Idle in System Tray</span>
+              <span class="bench-nums"><strong>8.7 MB</strong> RAM &middot; <strong>0.0%</strong> CPU</span>
+            </div>
+            <div class="bar-track"><div class="bar-fill bar-emerald"></div></div>
+          </div>
+
+          <div class="bench-row">
+            <div class="bench-top">
+              <span class="bench-name">Active 720p30 stream in tray</span>
+              <span class="bench-nums"><strong>19.9 MB</strong> RAM &middot; <strong>1.4%</strong> CPU</span>
+            </div>
+            <div class="bar-track"><div class="bar-fill bar-amber"></div></div>
+          </div>
+
+          <div class="bench-row">
+            <div class="bench-top">
+              <span class="bench-name">Active 720p30 with preview window open</span>
+              <span class="bench-nums"><strong>2.1%</strong> CPU &middot; <strong>1 ms</strong> USB / <strong>4 ms</strong> Wi-Fi</span>
+            </div>
+            <div class="bar-track"><div class="bar-fill bar-coral"></div></div>
+          </div>
         </div>
-        <div class="step-item">
-          <div class="step-num">03</div>
-          <h3>Join any meeting</h3>
-          <p>Select CamSpeak Camera and CABLE Output in Google Meet, Zoom, Discord, or OBS. Your phone reconnects over USB or Wi-Fi automatically.</p>
+        <div class="bench-foot">
+          <span>WebView2 suspends when hidden</span>
+          <span>Local network only</span>
         </div>
       </div>
-    </section>
 
-    <section class="section" id="specs">
-      <div class="section-head">
-        <h2>Technical details</h2>
-        <p class="section-note">Verified hardware benchmarks and security design.</p>
-      </div>
-      <div class="spec-table-wrap">
-        <table class="specs">
-          <tbody>
-            <tr>
-              <th scope="row">Transport and latency</th>
-              <td>USB ADB reverse tunnel (<span class="mono">1 to 2 ms</span>) and local Wi-Fi LAN (<span class="mono">4 to 5 ms</span>)</td>
-            </tr>
-            <tr>
-              <th scope="row">Encryption</th>
-              <td>Ephemeral <span class="mono">X25519</span> handshake, <span class="mono">HKDF-SHA256</span>, 6-digit PIN mutual HMAC, and <span class="mono">ChaCha20-Poly1305</span> AEAD per packet</td>
-            </tr>
-            <tr>
-              <th scope="row">Video pipeline</th>
-              <td>Hardware Android MediaCodec H.264 to native Windows 11 Media Foundation FrameServer virtual camera (dynamic supported resolutions)</td>
-            </tr>
-            <tr>
-              <th scope="row">Audio pipeline</th>
-              <td>48 kHz mono PCM with Android acoustic echo cancellation, noise suppression, adaptive jitter buffer, and WASAPI output</td>
-            </tr>
-            <tr>
-              <th scope="row">Desktop footprint</th>
-              <td><span class="mono">8.7 MB</span> private RAM and <span class="mono">0.0%</span> CPU idle in System Tray with lazy WebView2 process suspension</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-    </section>
-
-    <section class="section">
-      <div class="notes-box">
-        <div><strong>What is new in v${ver}:</strong> ${releaseNotes}</div>
-        <a href="${GITHUB_REPO_URL}/releases/tag/v${ver}" rel="noopener">Release notes on GitHub</a>
+      <div class="panel">
+        <div class="panel-head">
+          <h2>What is new</h2>
+          <span class="panel-tag">v${ver}</span>
+        </div>
+        <ul class="imp-list">
+          ${improvementItems}
+        </ul>
+        <a class="imp-link" href="${GITHUB_REPO_URL}/releases/tag/v${ver}" rel="noopener">Full release notes on GitHub</a>
       </div>
     </section>
 
     <footer>
-      <span>CamSpeak v${ver} · MIT License · Local network only</span>
+      <span>CamSpeak v${ver} &middot; MIT License</span>
       <div class="foot-links">
-        <a href="${GITHUB_REPO_URL}" rel="noopener">GitHub repository</a>
+        <a href="${GITHUB_REPO_URL}" rel="noopener">GitHub</a>
         <a href="/latest.json">Manifest JSON</a>
-        <a href="/download/windows">Windows .exe</a>
-        <a href="/download/android">Android .apk</a>
       </div>
     </footer>
   </main>
 
   <script>
     (() => {
-      // Promote Android APK to primary filled button automatically when visited on an Android phone.
+      // Auto-promote Android APK button when opened on Android.
       if (/Android/i.test(navigator.userAgent)) {
-        const winCta = document.getElementById("hero-win-cta");
-        const andCta = document.getElementById("hero-and-cta");
-        if (winCta && andCta) {
-          winCta.classList.remove("btn-primary");
-          andCta.classList.add("btn-primary");
-          andCta.parentElement.prepend(andCta);
+        const winBtn = document.getElementById("cta-win");
+        const andBtn = document.getElementById("cta-and");
+        if (winBtn && andBtn) {
+          winBtn.classList.remove("btn-primary");
+          andBtn.classList.add("btn-primary");
+          andBtn.parentElement.prepend(andBtn);
         }
       }
 
-      // Interactive USB / Wi-Fi and 16:9 / 9:16 architectural preview toggles.
-      const stage = document.getElementById("stage-preview");
-      const linkLabel = document.getElementById("stage-link-label");
-      const phoneMode = document.getElementById("mini-phone-mode");
-      const miniRes = document.getElementById("mini-res");
-      const orientLbl = document.getElementById("mini-orient-lbl");
-      const phoneVf = document.getElementById("mini-phone-vf");
-      const bUsb = document.getElementById("btn-mode-usb");
-      const bWifi = document.getElementById("btn-mode-wifi");
-      const b169 = document.getElementById("btn-orient-169");
-      const b916 = document.getElementById("btn-orient-916");
+      const stage = document.getElementById("motion-stage");
+      const linkText = document.getElementById("link-text");
+      const phoneLbl = document.getElementById("svg-phone-lbl");
+      const tunnelLbl = document.getElementById("svg-tunnel-lbl");
+      const pcFrame = document.getElementById("svg-pc-frame");
+      const pcRes = document.getElementById("svg-pc-res");
+      const bUsb = document.getElementById("m-usb");
+      const bWifi = document.getElementById("m-wifi");
+      const b169 = document.getElementById("m-169");
+      const b916 = document.getElementById("m-916");
+      const pauseBtn = document.getElementById("btn-pause-motion");
 
-      let transport = "usb";
-      let orient = "landscape";
+      let mode = "usb";
+      let aspect = "169";
 
-      function syncPreview() {
-        const isUsb = transport === "usb";
-        const isPort = orient === "portrait";
+      function syncStage() {
+        const isUsb = mode === "usb";
+        const isVert = aspect === "916";
         bUsb.setAttribute("aria-pressed", String(isUsb));
         bWifi.setAttribute("aria-pressed", String(!isUsb));
-        b169.setAttribute("aria-pressed", String(!isPort));
-        b916.setAttribute("aria-pressed", String(isPort));
-        stage.dataset.orient = orient;
-        linkLabel.textContent = isUsb ? "USB Tunnel · 1 ms · E2EE" : "Wi-Fi LAN · 4 ms · E2EE";
-        phoneMode.textContent = isUsb ? "USB" : "Wi-Fi";
-        miniRes.textContent = isPort ? "1080x1920 · 30 fps" : "1920x1080 · 30 fps";
-        orientLbl.textContent = isPort ? "Vertical 9:16" : "Horizontal 16:9";
-        phoneVf.textContent = isPort ? "9:16 Vertical" : "16:9 Live";
+        b169.setAttribute("aria-pressed", String(!isVert));
+        b916.setAttribute("aria-pressed", String(isVert));
+        linkText.textContent = isUsb ? "USB · 1 ms · E2EE" : "Wi-Fi · 4 ms · E2EE";
+        phoneLbl.textContent = isUsb ? "ANDROID · USB" : "ANDROID · WI-FI";
+        tunnelLbl.textContent = isUsb ? "1 ms USB" : "4 ms Wi-Fi";
+        if (isVert) {
+          pcFrame.setAttribute("x", "336");
+          pcFrame.setAttribute("width", "76");
+          pcRes.textContent = "1080x1920 · 9:16";
+        } else {
+          pcFrame.setAttribute("x", "260");
+          pcFrame.setAttribute("width", "228");
+          pcRes.textContent = "1920x1080 · 16:9";
+        }
       }
 
-      bUsb?.addEventListener("click", () => { transport = "usb"; syncPreview(); });
-      bWifi?.addEventListener("click", () => { transport = "wifi"; syncPreview(); });
-      b169?.addEventListener("click", () => { orient = "landscape"; syncPreview(); });
-      b916?.addEventListener("click", () => { orient = "portrait"; syncPreview(); });
+      bUsb?.addEventListener("click", () => { mode = "usb"; syncStage(); });
+      bWifi?.addEventListener("click", () => { mode = "wifi"; syncStage(); });
+      b169?.addEventListener("click", () => { aspect = "169"; syncStage(); });
+      b916?.addEventListener("click", () => { aspect = "916"; syncStage(); });
 
-      // Copy SHA-256 digest buttons inside expandable checksum disclosures.
-      for (const btn of document.querySelectorAll("[data-copy]")) {
+      pauseBtn?.addEventListener("click", () => {
+        const paused = stage.dataset.paused === "true";
+        stage.dataset.paused = String(!paused);
+        pauseBtn.textContent = paused ? "Pause" : "Play";
+      });
+
+      for (const btn of document.querySelectorAll("[data-hash]")) {
         btn.addEventListener("click", async () => {
-          const target = document.getElementById(btn.dataset.copy);
-          if (!target) return;
           try {
-            await navigator.clipboard.writeText(target.textContent.trim());
-            const prev = btn.textContent;
+            await navigator.clipboard.writeText(btn.dataset.hash);
             btn.textContent = "Copied";
-            setTimeout(() => { btn.textContent = prev; }, 1600);
+            setTimeout(() => { btn.textContent = "Copy"; }, 1400);
           } catch {}
         });
-      }
-
-      // Fallback scroll-hide header when CSS scroll-state container queries are unavailable.
-      if (!CSS.supports("container-type", "scroll-state")) {
-        const bar = document.querySelector(".top-bar");
-        let lastY = scrollY;
-        addEventListener("scroll", () => {
-          const y = Math.max(0, Math.min(scrollY, document.documentElement.scrollHeight - innerHeight));
-          if (y === lastY) return;
-          bar?.classList.toggle("is-hidden", y > lastY && y > bar.offsetHeight);
-          lastY = y;
-        }, { passive: true });
       }
     })();
   </script>
