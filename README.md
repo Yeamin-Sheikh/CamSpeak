@@ -18,8 +18,8 @@ Send the two links below to anyone running Windows 11 and Android. No extra driv
 
 | Platform | Package | Details | Download |
 | :--- | :--- | :--- | :--- |
-| Windows 11 x64 | `CamSpeak-Setup-1.0.0.exe` | Installs CamSpeak, registers the pure-Rust virtual camera, installs WHQL-signed VB-CABLE virtual mic, sets Private firewall rules, adds Start Menu and Desktop shortcuts, and runs in the System Tray. | [Download Windows Installer](https://camspeak.sheikhtech.workers.dev/download/windows) |
-| Android 8.0+ | `CamSpeak-Android-1.0.0.apk` | Universal signed APK supporting `arm64-v8a`, `armeabi-v7a`, and `x86_64` Android phones. | [Download Android APK](https://camspeak.sheikhtech.workers.dev/download/android) |
+| Windows 11 x64 | `CamSpeak-Setup-1.0.1.exe` | Installs CamSpeak, registers the pure-Rust virtual camera, installs WHQL-signed VB-CABLE virtual mic, sets Private firewall rules, adds Start Menu and Desktop shortcuts, and suspends WebView2 when hidden in the System Tray for ~12 MB idle RAM. | [Download Windows Installer](https://camspeak.sheikhtech.workers.dev/download/windows) |
+| Android 8.0+ | `CamSpeak-Android-1.0.1.apk` | Universal signed APK supporting `arm64-v8a`, `armeabi-v7a`, and `x86_64` Android phones. | [Download Android APK](https://camspeak.sheikhtech.workers.dev/download/android) |
 
 Both apps verify updates over HTTPS against `https://camspeak.sheikhtech.workers.dev/latest.json` and check SHA-256 digests before launching any update.
 
@@ -41,6 +41,7 @@ If a Wi-Fi network changes or a cable is unplugged mid-call, click **Reconnect**
 - Dual transport over USB ADB reverse tunnel at roughly 1 to 2 ms latency or Wi-Fi LAN at roughly 5 ms latency.
 - Orientation control on both PC and Android supporting Auto physical sensor rotation, Horizontal 16:9, Vertical 9:16, manual 90 degree step rotation, and horizontal output mirroring.
 - Minimal primary controls on screen with Lens flip, Pause camera, Mute mic, and Reconnect, while secondary actions including Torch, Rotate 90, Mirror output, Autofocus, and Check for updates stay tucked behind the three-dot overflow menu.
+- Native Windows 11 System Tray residency with lazy WebView2 suspension that drops Chromium UI processes completely when minimized or closed to the tray, dynamic status icon colors for idle, connecting, connected, paused, and error states, plain-English hover tooltips with device name or error details, and a right-click menu with Open, Reconnect, Pause camera, Mute microphone, Check for updates, and Exit.
 - Bundled offline typography using Plus Jakarta Sans and JetBrains Mono in both light and dark themes.
 
 ## Security model

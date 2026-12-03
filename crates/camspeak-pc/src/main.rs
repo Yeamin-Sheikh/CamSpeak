@@ -14,6 +14,7 @@ mod driver_setup;
 mod qr;
 mod server;
 mod state;
+mod tray;
 mod ui_server;
 mod updater;
 mod vcam_host;

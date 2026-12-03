@@ -8,7 +8,7 @@
     5. SHA-256 release checksums (`dist/checksums.json`) for GitHub Releases + Cloudflare Worker
 #>
 param(
-    [string]$Version = "1.0.0"
+    [string]$Version = "1.0.1"
 )
 
 $ErrorActionPreference = 'Stop'

@@ -3,7 +3,7 @@
 ; and Android ADB binaries for zero-config USB + Wi-Fi setup.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.0.0"
+  #define MyAppVersion "1.0.1"
 #endif
 
 [Setup]

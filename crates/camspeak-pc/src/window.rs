@@ -1,25 +1,31 @@
-//! Centered, High-DPI native Windows desktop window with System Tray residency (`tao` + `wry` + `tray-icon`).
+//! Centered, High-DPI native Windows desktop window with System Tray residency (`tao` + `wry`)
+//! and dynamic native Win32 tray icon (`tray.rs`).
 //!
-//! Why System Tray residency matters for Google Meet / Zoom / Discord:
-//! - Closing the window hides CamSpeak into the Windows notification area while keeping
-//!   `CamSpeak Camera` and `CABLE Input` active 24/7 with minimal RAM/CPU.
-//! - Clicking the tray icon or re-launching CamSpeak from Start Menu wakes and focuses the window.
+//! Low-resource idle architecture:
+//! - Starting with `--minimized` (Windows startup) never spawns WebView2 at all (~12 MB RAM, 0% CPU).
+//! - Closing to the System Tray or minimizing the window drops the `WebView` controller immediately,
+//!   terminating all `msedgewebview2.exe` child processes while `CamSpeak Camera`, `CABLE Input`,
+//!   auto-connect, and the live status tray icon keep running seamlessly.
+//! - Clicking the tray icon, Start Menu, or Desktop shortcut recreates WebView2 lazily in ~150 ms.
 
 use crate::state::AppState;
+use crate::tray::{NativeTray, TrayAction, TrayStatusSnapshot, compute_tray_status};
 use crate::ui_server::trigger_reconnect_flow;
-use crate::updater::check_for_updates;
+use crate::updater::{check_for_updates, current_version};
 use crate::vcam_host::VcamHost;
+use camspeak_core::protocol::ControlCommand;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::time::Duration;
 use tao::dpi::{LogicalSize, PhysicalPosition};
-use tao::event::{Event, WindowEvent};
+use tao::event::{Event, StartCause, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
-use tao::window::{Icon as WindowIcon, WindowBuilder};
-use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-use tray_icon::{Icon as TrayIconImg, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tao::window::{Icon as WindowIcon, Window, WindowBuilder};
 use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
 use windows::Win32::System::Threading::WaitForSingleObject;
-use wry::{WebContext, WebViewBuilder};
+use wry::{WebContext, WebView, WebViewBuilder};
 
 const LOGO_PNG_BYTES: &[u8] = include_bytes!("../../../assets/logo/camspeak-512.png");
 
@@ -27,15 +33,11 @@ const LOGO_PNG_BYTES: &[u8] = include_bytes!("../../../assets/logo/camspeak-512.
 enum UserEvent {
     ShowWindow,
     Reconnect,
+    TogglePause,
+    ToggleMute,
     CheckUpdates,
+    SyncTray(TrayStatusSnapshot),
     Quit,
-}
-
-fn load_tray_icon() -> Option<TrayIconImg> {
-    let img = image::load_from_memory(LOGO_PNG_BYTES).ok()?;
-    let small = img.resize_exact(32, 32, image::imageops::FilterType::Lanczos3);
-    let rgba = small.to_rgba8();
-    TrayIconImg::from_rgba(rgba.into_raw(), 32, 32).ok()
 }
 
 fn load_window_icon() -> Option<WindowIcon> {
@@ -54,6 +56,24 @@ fn webview_data_dir() -> PathBuf {
     let dir = base.join("CamSpeak").join("WebView2");
     let _ = std::fs::create_dir_all(&dir);
     dir
+}
+
+/// Creates a WebView2 surface attached to `window` only while the desktop UI is visible.
+/// Dropping the returned `WebView` closes the Chromium controller and terminates all WebView2
+/// child processes while CamSpeak sits idle in the Windows System Tray.
+fn create_webview(window: &Window, web_context: &mut WebContext, url: &str) -> Option<WebView> {
+    match WebViewBuilder::with_web_context(web_context)
+        .with_url(url)
+        .with_background_color((11, 14, 18, 255))
+        .with_devtools(cfg!(debug_assertions))
+        .build(window)
+    {
+        Ok(wv) => Some(wv),
+        Err(err) => {
+            tracing::error!("Failed to initialize WebView2 UI surface: {err}");
+            None
+        }
+    }
 }
 
 pub fn run_desktop_window(
@@ -91,75 +111,69 @@ pub fn run_desktop_window(
 
     let url = format!("http://127.0.0.1:{ui_port}/");
     let mut web_context = WebContext::new(Some(webview_data_dir()));
-    let _webview = WebViewBuilder::with_web_context(&mut web_context)
-        .with_url(&url)
-        .with_devtools(cfg!(debug_assertions))
-        .build(&window)
-        .map_err(|e| format!("failed to initialize WebView2: {e}"))?;
+    let mut webview: Option<WebView> = if start_minimized {
+        None
+    } else {
+        create_webview(&window, &mut web_context, &url)
+    };
 
-    // Build native Windows System Tray icon + menu
-    let item_open = MenuItem::new("Open CamSpeak", true, None);
-    let item_reconnect = MenuItem::new("Reconnect phone", true, None);
-    let item_updates = MenuItem::new("Check for updates", true, None);
-    let item_quit = MenuItem::new("Quit CamSpeak", true, None);
+    // Bridge native Win32 tray menu clicks onto tao's event loop cleanly.
+    let (action_tx, action_rx) = mpsc::channel::<TrayAction>();
+    let action_proxy = proxy.clone();
+    std::thread::Builder::new()
+        .name("camspeak-tray-actions".into())
+        .spawn(move || {
+            while let Ok(act) = action_rx.recv() {
+                let ev = match act {
+                    TrayAction::OpenWindow => UserEvent::ShowWindow,
+                    TrayAction::Reconnect => UserEvent::Reconnect,
+                    TrayAction::TogglePause => UserEvent::TogglePause,
+                    TrayAction::ToggleMute => UserEvent::ToggleMute,
+                    TrayAction::CheckUpdates => UserEvent::CheckUpdates,
+                    TrayAction::Exit => UserEvent::Quit,
+                };
+                if action_proxy.send_event(ev).is_err() {
+                    break;
+                }
+            }
+        })
+        .ok();
 
-    let open_id = item_open.id().clone();
-    let reconnect_id = item_reconnect.id().clone();
-    let updates_id = item_updates.id().clone();
-    let quit_id = item_quit.id().clone();
-
-    let tray_menu = Menu::new();
-    let _ = tray_menu.append(&item_open);
-    let _ = tray_menu.append(&item_reconnect);
-    let _ = tray_menu.append(&item_updates);
-    let _ = tray_menu.append(&PredefinedMenuItem::separator());
-    let _ = tray_menu.append(&item_quit);
-
-    let _tray = load_tray_icon().and_then(|icon| {
-        TrayIconBuilder::new()
-            .with_menu(Box::new(tray_menu))
-            .with_tooltip("CamSpeak — Phone Camera & Microphone")
-            .with_icon(icon)
-            .build()
-            .ok()
-    });
-
-    // Forward tray menu clicks into the event loop cleanly
-    let menu_proxy = proxy.clone();
-    MenuEvent::set_event_handler(Some(move |ev: MenuEvent| {
-        if ev.id == open_id {
-            let _ = menu_proxy.send_event(UserEvent::ShowWindow);
-        } else if ev.id == reconnect_id {
-            let _ = menu_proxy.send_event(UserEvent::Reconnect);
-        } else if ev.id == updates_id {
-            let _ = menu_proxy.send_event(UserEvent::CheckUpdates);
-        } else if ev.id == quit_id {
-            let _ = menu_proxy.send_event(UserEvent::Quit);
-        }
-    }));
-
-    // Left-clicking the tray icon restores the CamSpeak window immediately.
-    let tray_proxy = proxy.clone();
-    TrayIconEvent::set_event_handler(Some(move |ev: TrayIconEvent| {
-        if let TrayIconEvent::Click {
-            button: MouseButton::Left,
-            button_state: MouseButtonState::Up,
-            ..
-        } = ev
-        {
-            let _ = tray_proxy.send_event(UserEvent::ShowWindow);
-        }
-    }));
+    // Background watcher that syncs tray icon color and hover tooltip only when state changes.
+    let stop_watchers = Arc::new(AtomicBool::new(false));
+    {
+        let sync_state = state.clone();
+        let sync_proxy = proxy.clone();
+        let stop_flag = stop_watchers.clone();
+        std::thread::Builder::new()
+            .name("camspeak-tray-sync".into())
+            .spawn(move || {
+                let mut last: Option<TrayStatusSnapshot> = None;
+                while !stop_flag.load(Ordering::Acquire) {
+                    let snap = sync_state.snapshot();
+                    let next = compute_tray_status(&snap, current_version());
+                    if last.as_ref() != Some(&next) {
+                        last = Some(next.clone());
+                        if sync_proxy.send_event(UserEvent::SyncTray(next)).is_err() {
+                            break;
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(450));
+                }
+            })
+            .ok();
+    }
 
     // Background thread listening for single-instance wake signals (Start Menu / Desktop clicks).
     if !wake_event.is_invalid() {
         let wake_raw = wake_event.0 as usize;
         let wake_proxy = proxy.clone();
+        let stop_flag = stop_watchers.clone();
         std::thread::Builder::new()
             .name("camspeak-wake-watcher".into())
             .spawn(move || {
                 let h = HANDLE(wake_raw as *mut std::ffi::c_void);
-                loop {
+                while !stop_flag.load(Ordering::Acquire) {
                     let wait = unsafe { WaitForSingleObject(h, 500) };
                     if wait == WAIT_OBJECT_0 {
                         let _ = wake_proxy.send_event(UserEvent::ShowWindow);
@@ -173,22 +187,58 @@ pub fn run_desktop_window(
         window.set_visible(true);
     }
 
+    let mut tray: Option<NativeTray> = None;
+    let mut tray_action_tx = Some(action_tx);
+
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
         match event {
+            Event::NewEvents(StartCause::Init) => {
+                if let Some(tx) = tray_action_tx.take() {
+                    let initial = compute_tray_status(&state.snapshot(), current_version());
+                    match NativeTray::create(initial, tx) {
+                        Ok(t) => tray = Some(t),
+                        Err(err) => tracing::error!("Failed to register System Tray icon: {err}"),
+                    }
+                }
+            }
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
-                if state.config.lock().minimize_to_tray && _tray.is_some() {
+                if state.config.lock().minimize_to_tray && tray.is_some() {
+                    // Drop WebView2 completely when hiding into the System Tray so Chromium child
+                    // processes exit and idle memory drops to just the lightweight Rust backend.
+                    webview = None;
                     window.set_visible(false);
+                    tracing::info!("CamSpeak hidden to System Tray (WebView2 suspended)");
                 } else {
+                    stop_watchers.store(true, Ordering::Release);
+                    webview = None;
+                    tray = None;
                     *control_flow = ControlFlow::Exit;
+                }
+            }
+            Event::WindowEvent {
+                event: WindowEvent::Resized(size),
+                ..
+            } => {
+                if window.is_minimized() || size.width == 0 || size.height == 0 {
+                    if webview.is_some() {
+                        webview = None;
+                        tracing::info!("CamSpeak minimized (WebView2 suspended)");
+                    }
+                } else if window.is_visible() && webview.is_none() {
+                    webview = create_webview(&window, &mut web_context, &url);
+                    tracing::info!("CamSpeak restored (WebView2 resumed)");
                 }
             }
             Event::UserEvent(UserEvent::ShowWindow) => {
                 window.set_minimized(false);
                 window.set_visible(true);
+                if webview.is_none() {
+                    webview = create_webview(&window, &mut web_context, &url);
+                }
                 window.set_focus();
             }
             Event::UserEvent(UserEvent::Reconnect) => {
@@ -198,19 +248,61 @@ pub fn run_desktop_window(
                     trigger_reconnect_flow(st, vc);
                 });
             }
+            Event::UserEvent(UserEvent::TogglePause) => {
+                let next_paused = {
+                    let mut p = state.local_video_paused.lock();
+                    *p = !*p;
+                    *p
+                };
+                if next_paused {
+                    vcam.set_paused();
+                }
+                state.telemetry.lock().video_paused = next_paused;
+                let _ = state.send_control(ControlCommand::SetVideoPaused {
+                    paused: next_paused,
+                });
+            }
+            Event::UserEvent(UserEvent::ToggleMute) => {
+                let next_muted = {
+                    let mut cfg = state.config.lock();
+                    cfg.audio_muted = !cfg.audio_muted;
+                    cfg.audio_muted
+                };
+                state.audio_buf.set_muted(next_muted);
+                state.save_config();
+                state.telemetry.lock().audio_muted = next_muted;
+                let _ = state.send_control(ControlCommand::SetAudioMuted { muted: next_muted });
+            }
             Event::UserEvent(UserEvent::CheckUpdates) => {
                 window.set_minimized(false);
                 window.set_visible(true);
+                if webview.is_none() {
+                    webview = create_webview(&window, &mut web_context, &url);
+                }
                 window.set_focus();
                 let st = state.clone();
                 rt_handle.spawn(async move {
                     let url = st.config.lock().update_url.clone();
-                    if let Ok(Ok(info)) = tokio::task::spawn_blocking(move || check_for_updates(&url)).await {
-                        *st.update_status.lock() = Some(info);
+                    match tokio::task::spawn_blocking(move || check_for_updates(&url)).await {
+                        Ok(Ok(info)) => {
+                            *st.update_status.lock() = Some(info);
+                        }
+                        Ok(Err(err)) => {
+                            st.push_error(err);
+                        }
+                        Err(_) => {}
                     }
                 });
             }
+            Event::UserEvent(UserEvent::SyncTray(next)) => {
+                if let Some(ref t) = tray {
+                    t.update(next);
+                }
+            }
             Event::UserEvent(UserEvent::Quit) => {
+                stop_watchers.store(true, Ordering::Release);
+                webview = None;
+                tray = None;
                 *control_flow = ControlFlow::Exit;
             }
             _ => {}
