@@ -33,3 +33,7 @@ Thumbs.db
 .idea/
 .vscode/
 *.log
+
+# Promotional video renders and scratch frames
+/marketing/output/
+/marketing/tmp/

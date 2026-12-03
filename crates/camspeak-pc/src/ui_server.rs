@@ -6,7 +6,9 @@ use crate::autostart::set_start_with_windows;
 use crate::driver_setup::{probe_driver_status, run_driver_install, run_driver_uninstall};
 use crate::qr::{discover_lan_ipv4s, generate_pairing_qr_svg};
 use crate::state::AppState;
-use crate::updater::{check_for_updates, current_version, download_and_launch_update};
+use crate::updater::{
+    check_for_updates, current_version, download_and_launch_update, open_download_page,
+};
 use crate::vcam_host::VcamHost;
 use axum::{
     Json, Router,
@@ -198,6 +200,7 @@ enum UiAction {
     Reconnect,
     CheckUpdates,
     InstallUpdate,
+    OpenDownloadPage,
     InstallDrivers,
     UninstallDrivers,
     RefreshDrivers,
@@ -448,6 +451,17 @@ async fn handle_action(
                 .await
                 .unwrap_or_else(|e| Err(CamSpeakError::update_check_failed(&e.to_string())));
             match res {
+                Ok(msg) => (true, msg),
+                Err(err) => {
+                    let msg = err.reason.clone();
+                    ctx.state.push_error(err);
+                    (false, msg)
+                }
+            }
+        }
+        UiAction::OpenDownloadPage => {
+            let url = ctx.state.config.lock().update_url.clone();
+            match open_download_page(&url) {
                 Ok(msg) => (true, msg),
                 Err(err) => {
                     let msg = err.reason.clone();

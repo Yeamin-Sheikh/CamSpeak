@@ -291,7 +291,7 @@ dependencies = [
 
 [[package]]
 name = "camspeak-android-jni"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "android_logger",
  "camspeak-core",
@@ -305,7 +305,7 @@ dependencies = [
 
 [[package]]
 name = "camspeak-core"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "chacha20poly1305",
  "hex",
@@ -322,7 +322,7 @@ dependencies = [
 
 [[package]]
 name = "camspeak-pc"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "axum",
  "camspeak-core",
@@ -350,7 +350,7 @@ dependencies = [
 
 [[package]]
 name = "camspeak-vcam"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "camspeak-core",
  "parking_lot",

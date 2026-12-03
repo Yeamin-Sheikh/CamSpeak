@@ -81,6 +81,7 @@
   const appVerLabel = $("app-ver-label");
   const updateSummary = $("update-summary");
   const btnCheckUpdates = $("btn-check-updates");
+  const btnDownloadPage = $("btn-download-page");
   const btnInstallUpdate = $("btn-install-update");
 
   // Build 28 segmented VU bars once.
@@ -631,6 +632,9 @@
   }
 
   btnCheckUpdates.addEventListener("click", runUpdateCheck);
+  btnDownloadPage.addEventListener("click", () => {
+    postAction({ action: "open_download_page" });
+  });
   btnInstallUpdate.addEventListener("click", async () => {
     btnInstallUpdate.disabled = true;
     btnInstallUpdate.textContent = "Downloading and verifying SHA-256...";

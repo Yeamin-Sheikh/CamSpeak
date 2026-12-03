@@ -217,3 +217,36 @@ pub fn download_and_launch_update(manifest_url: &str) -> Result<String> {
         written / 1024
     ))
 }
+
+/// Opens the CamSpeak Cloudflare download portal in the user's default Windows browser so
+/// desktop users can quickly grab the Android APK or installer directly from their PC.
+pub fn open_download_page(manifest_url: &str) -> Result<String> {
+    let page_url = if let Some(base) = manifest_url.trim().strip_suffix("/latest.json") {
+        format!("{base}/")
+    } else if manifest_url.trim().starts_with("https://") {
+        manifest_url.trim().to_string()
+    } else {
+        "https://camspeak.sheikhtech.workers.dev/".to_string()
+    };
+    validate_https_url(&page_url)?;
+
+    let verb = HSTRING::from("open");
+    let url_h = HSTRING::from(page_url.as_str());
+    let hinst = unsafe {
+        ShellExecuteW(
+            None,
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(url_h.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (hinst.0 as isize) <= 32 {
+        return Err(CamSpeakError::update_check_failed(
+            "failed to open download page in default browser",
+        ));
+    }
+
+    Ok("Opened CamSpeak download page in browser.".to_string())
+}
