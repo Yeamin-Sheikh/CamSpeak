@@ -1,0 +1,30 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Optical lens outer ring (scaled cleanly inside Android adaptive icon 66dp safe zone) -->
+    <path
+        android:pathData="M48,38 A16,16 0 1,0 48,70 A16,16 0 1,0 48,38 Z"
+        android:strokeWidth="4.4"
+        android:strokeColor="#F3F6F8" />
+    <!-- Emerald aperture core -->
+    <path
+        android:fillColor="#10B981"
+        android:pathData="M48,48.6 A5.4,5.4 0 1,0 48,59.4 A5.4,5.4 0 1,0 48,48.6 Z" />
+    <!-- Subtle specular dot -->
+    <path
+        android:fillColor="#A7F3D0"
+        android:pathData="M46.2,50.8 A1.3,1.3 0 1,0 46.2,53.4 A1.3,1.3 0 1,0 46.2,50.8 Z" />
+    <!-- Acoustic wave arcs -->
+    <path
+        android:pathData="M69.2,44.2 A14.2,14.2 0 0,1 69.2,63.8"
+        android:strokeWidth="3.8"
+        android:strokeColor="#10B981"
+        android:strokeLineCap="round" />
+    <path
+        android:pathData="M75.4,38.8 A22.2,22.2 0 0,1 75.4,69.2"
+        android:strokeWidth="3.4"
+        android:strokeColor="#7510B981"
+        android:strokeLineCap="round" />
+</vector>

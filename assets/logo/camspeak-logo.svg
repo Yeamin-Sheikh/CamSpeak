@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" fill="none">
+  <!-- Minimal grounded squircle base: crisp slate-charcoal with subtle 1px hairline -->
+  <rect x="24" y="24" width="464" height="464" rx="112" fill="#13181D"/>
+  <rect x="25.5" y="25.5" width="461" height="461" rx="110.5" stroke="#242E38" stroke-width="3"/>
+
+  <!-- Optical camera lens outer ring (slightly left-weighted to balance acoustic arcs) -->
+  <circle cx="222" cy="256" r="104" stroke="#F3F6F8" stroke-width="28"/>
+
+  <!-- Inner lens aperture dot in fresh emerald-teal -->
+  <circle cx="222" cy="256" r="34" fill="#10B981"/>
+
+  <!-- Subtle specular catchlight inside aperture -->
+  <circle cx="211" cy="245" r="8" fill="#A7F3D0"/>
+
+  <!-- Two clean acoustic wave arcs representing live microphone transmission -->
+  <path d="M 358 192 A 92 92 0 0 1 358 320" stroke="#10B981" stroke-width="24" stroke-linecap="round"/>
+  <path d="M 398 156 A 144 144 0 0 1 398 356" stroke="#10B981" stroke-opacity="0.45" stroke-width="22" stroke-linecap="round"/>
+</svg>

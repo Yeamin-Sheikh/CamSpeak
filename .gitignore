@@ -1,0 +1,35 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# Release installers & packages (published via GitHub Releases + Cloudflare Worker)
+/dist/
+
+# Local user configs, NDK paths, and signing material (NEVER commit)
+.cargo/config.toml
+config.json
+*.jks
+*.keystore
+signing.properties
+
+# Android Gradle & local SDK config
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/app/src/main/jniLibs/**/*.so
+*.apk
+*.aab
+*.ap_
+
+# Third-party redistributed binaries fetched at package time by scripts/build-and-package.ps1
+# (Not committed to public source repo; bundled into the signed Windows installer release asset)
+/drivers/vbcable/
+/drivers/adb/
+
+# OS & editor clutter
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.log

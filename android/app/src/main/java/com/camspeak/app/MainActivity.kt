@@ -1,0 +1,1644 @@
+package com.camspeak.app
+
+import android.Manifest
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Matrix
+import android.graphics.SurfaceTexture
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.view.OrientationEventListener
+import android.view.TextureView
+import android.view.WindowManager
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
+import com.camspeak.app.capture.AudioCapturer
+import com.camspeak.app.capture.CameraEncoder
+import com.camspeak.app.capture.CameraInfoItem
+import com.camspeak.app.capture.CapabilityProbe
+import com.camspeak.app.nativebridge.CamSpeakNative
+import com.camspeak.app.service.StreamForegroundService
+import com.camspeak.app.theme.CamSpeakPalette
+import com.camspeak.app.theme.CamSpeakTheme
+import com.camspeak.app.theme.JetBrainsMono
+import com.camspeak.app.theme.PlusJakartaSans
+import com.camspeak.app.update.UpdateInfo
+import com.camspeak.app.update.UpdateManager
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+
+data class DiscoveredPc(val hostName: String, val ip: String, val port: Int)
+
+data class DiagnosticBanner(
+    val code: String,
+    val title: String,
+    val reason: String,
+    val suggestion: String,
+)
+
+class MainActivity : ComponentActivity() {
+    private val prefs by lazy { getSharedPreferences("camspeak_prefs", Context.MODE_PRIVATE) }
+
+    // Observable UI state
+    private var hasPermissions by mutableStateOf(false)
+    private var cameras by mutableStateOf<List<CameraInfoItem>>(emptyList())
+    private var activeCameraId by mutableStateOf("0")
+    private var activeWidth by mutableIntStateOf(1280)
+    private var activeHeight by mutableIntStateOf(720)
+    private var activeFps by mutableIntStateOf(30)
+    private var activeBitrateKbps by mutableIntStateOf(4500)
+    private var orientationMode by mutableStateOf("auto") // "auto", "landscape", "portrait", "manual"
+    private var rotationDeg by mutableIntStateOf(90)
+    private var sensorBucketDeg by mutableIntStateOf(0) // 0, 90, 180, 270 physical phone tilt
+    private var mirrorVideo by mutableStateOf(false)
+    private var torchOn by mutableStateOf(false)
+    private var videoPaused by mutableStateOf(false)
+    private var audioMuted by mutableStateOf(false)
+    private var audioLevel by mutableFloatStateOf(0f)
+
+    private var mode by mutableStateOf("usb") // "usb" or "wifi"
+    private var hostIp by mutableStateOf("192.168.1.10")
+    private var portText by mutableStateOf("47820")
+    private var pinText by mutableStateOf("")
+    private var autoConnectEnabled by mutableStateOf(true)
+    private var userManuallyDisconnected by mutableStateOf(false)
+    private var qrScanning by mutableStateOf(false)
+
+    private var connectionState by mutableStateOf("disconnected")
+    private var connectedHostName by mutableStateOf("")
+    private var activeTransport by mutableStateOf("")
+    private var rttMs by mutableIntStateOf(0)
+    private var bitrateKbps by mutableIntStateOf(0)
+    private var framesSent by mutableLongStateOf(0L)
+    private var discoveredPcs by mutableStateOf<List<DiscoveredPc>>(emptyList())
+    private var discovering by mutableStateOf(false)
+    private var diagnostic by mutableStateOf<DiagnosticBanner?>(null)
+
+    // Cloudflare update state
+    private var updateInfo by mutableStateOf<UpdateInfo?>(null)
+    private var updateStatusNote by mutableStateOf<String?>(null)
+    private var checkingUpdates by mutableStateOf(false)
+    private var installingUpdate by mutableStateOf(false)
+
+    private var cameraEncoder: CameraEncoder? = null
+    private var audioCapturer: AudioCapturer? = null
+    private var orientationListener: OrientationEventListener? = null
+    private var pendingAutoConnect: Boolean = false
+
+    private val permissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        val camOk = results[Manifest.permission.CAMERA] == true ||
+            ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+        val micOk = results[Manifest.permission.RECORD_AUDIO] == true ||
+            ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        hasPermissions = camOk && micOk
+        if (hasPermissions) {
+            diagnostic = null
+            initCaptureHardware()
+            if (pendingAutoConnect) {
+                pendingAutoConnect = false
+                startStreamConnection()
+            }
+        } else {
+            diagnostic = DiagnosticBanner(
+                code = "CS-PERM-001",
+                title = "Camera and microphone permissions required",
+                reason = "CamSpeak cannot capture video or audio until Android grants Camera and Record Audio access.",
+                suggestion = "Tap Grant camera and mic access below or enable both in Android App Settings.",
+            )
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+
+        mode = prefs.getString("mode", "usb") ?: "usb"
+        hostIp = prefs.getString("host_ip", "192.168.1.10") ?: "192.168.1.10"
+        portText = prefs.getString("port", "47820") ?: "47820"
+        pinText = prefs.getString("pin", "") ?: ""
+        orientationMode = prefs.getString("orientation_mode", "auto") ?: "auto"
+        autoConnectEnabled = prefs.getBoolean("auto_connect", true)
+        mirrorVideo = prefs.getBoolean("mirror_video", false)
+
+        setupOrientationSensor()
+        handleLaunchIntent(intent)
+        checkOrRequestPermissions()
+
+        setContent {
+            CamSpeakTheme {
+                CamSpeakPhoneScreen()
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleLaunchIntent(intent)
+        if (pendingAutoConnect && hasPermissions) {
+            pendingAutoConnect = false
+            startStreamConnection()
+        }
+    }
+
+    override fun onDestroy() {
+        orientationListener?.disable()
+        stopStreamConnection("App closed", manual = false)
+        cameraEncoder?.stop()
+        audioCapturer?.stop()
+        super.onDestroy()
+    }
+
+    private fun setupOrientationSensor() {
+        val listener = object : OrientationEventListener(this) {
+            override fun onOrientationChanged(deg: Int) {
+                if (deg == ORIENTATION_UNKNOWN) return
+                // Hysteresis around 0, 90, 180, 270 prevents jitter near 45-degree tilt boundaries.
+                val nextBucket = when {
+                    deg >= 335 || deg <= 25 -> 0
+                    deg in 65..115 -> 90
+                    deg in 155..205 -> 180
+                    deg in 245..295 -> 270
+                    else -> sensorBucketDeg
+                }
+                if (nextBucket != sensorBucketDeg) {
+                    sensorBucketDeg = nextBucket
+                    if (orientationMode == "auto") {
+                        recomputeEffectiveRotation(pushCaps = true)
+                    }
+                }
+            }
+        }
+        if (listener.canDetectOrientation()) {
+            listener.enable()
+            orientationListener = listener
+        }
+    }
+
+    private fun activeCameraInfo(): CameraInfoItem? {
+        return cameras.firstOrNull { it.id == activeCameraId } ?: cameras.firstOrNull()
+    }
+
+    /**
+     * Computes exact clockwise rotation sent to the Windows PC decoder so the video is always
+     * upright regardless of whether the user holds the phone vertically or props it horizontally
+     * for Google Meet, Zoom, Discord, or OBS.
+     */
+    private fun recomputeEffectiveRotation(pushCaps: Boolean) {
+        val cam = activeCameraInfo()
+        val sensor = cam?.sensorOrientation ?: 90
+        val isFront = cam?.facing == "front"
+
+        val computed = when (orientationMode) {
+            "landscape" -> {
+                // Horizontal 16:9 widescreen fill (0 degrees on standard 90-degree landscape sensors)
+                if (isFront && sensor == 270) 0 else 0
+            }
+            "portrait" -> {
+                if (isFront) 270 else 90
+            }
+            "auto" -> {
+                if (isFront) {
+                    (sensor - sensorBucketDeg + 360) % 360
+                } else {
+                    (sensor + sensorBucketDeg) % 360
+                }
+            }
+            else -> rotationDeg
+        }
+
+        if (computed != rotationDeg) {
+            rotationDeg = computed
+            cameraEncoder?.setRotation(rotationDeg)
+            if (pushCaps && connectionState == "streaming") {
+                CamSpeakNative.nativeSendCapabilities(currentCapsJson())
+            }
+        }
+    }
+
+    private fun handleLaunchIntent(intent: Intent?) {
+        if (intent == null) return
+        val usbHost = intent.getStringExtra("usb_host")
+        val usbPort = intent.getIntExtra("usb_port", 0)
+        val usbPin = intent.getStringExtra("usb_pin")
+        val auto = intent.getBooleanExtra("auto_connect", false)
+
+        if (!usbHost.isNullOrBlank()) {
+            mode = if (usbHost == "127.0.0.1") "usb" else "wifi"
+            if (usbHost != "127.0.0.1") hostIp = usbHost
+        }
+        if (usbPort in 1024..65535) {
+            portText = usbPort.toString()
+        }
+        if (!usbPin.isNullOrBlank()) {
+            pinText = usbPin.trim()
+        }
+        savePrefs()
+        if (auto) {
+            userManuallyDisconnected = false
+            pendingAutoConnect = true
+        }
+    }
+
+    private fun savePrefs() {
+        prefs.edit()
+            .putString("mode", mode)
+            .putString("host_ip", hostIp)
+            .putString("port", portText)
+            .putString("pin", pinText)
+            .putString("orientation_mode", orientationMode)
+            .putBoolean("auto_connect", autoConnectEnabled)
+            .putBoolean("mirror_video", mirrorVideo)
+            .apply()
+    }
+
+    private fun checkOrRequestPermissions() {
+        val needed = mutableListOf<String>()
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            needed.add(Manifest.permission.CAMERA)
+        }
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            needed.add(Manifest.permission.RECORD_AUDIO)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            needed.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+
+        if (needed.isEmpty()) {
+            hasPermissions = true
+            initCaptureHardware()
+            if (pendingAutoConnect) {
+                pendingAutoConnect = false
+                startStreamConnection()
+            }
+        } else {
+            permissionLauncher.launch(needed.toTypedArray())
+        }
+    }
+
+    private fun initCaptureHardware() {
+        if (cameras.isEmpty()) {
+            cameras = CapabilityProbe.probeCameras(this)
+            cameras.firstOrNull()?.let { first ->
+                activeCameraId = first.id
+                val preferred = first.resolutions.firstOrNull { it.width == 1280 && it.height == 720 }
+                    ?: first.resolutions.first()
+                activeWidth = preferred.width
+                activeHeight = preferred.height
+                recomputeEffectiveRotation(pushCaps = false)
+            }
+        }
+
+        if (cameraEncoder == null) {
+            cameraEncoder = CameraEncoder(
+                context = this,
+                onError = { code, title, reason, suggestion ->
+                    runOnUiThread {
+                        diagnostic = DiagnosticBanner(code, title, reason, suggestion)
+                    }
+                },
+                onQrDetected = { rawUri ->
+                    runOnUiThread {
+                        handleScannedQr(rawUri)
+                    }
+                },
+            )
+            startCameraPipeline()
+        }
+
+        if (audioCapturer == null) {
+            audioCapturer = AudioCapturer(
+                onLevel = { lvl -> audioLevel = lvl },
+                onError = { code, title, reason, suggestion ->
+                    runOnUiThread {
+                        diagnostic = DiagnosticBanner(code, title, reason, suggestion)
+                    }
+                },
+            )
+            audioCapturer?.start()
+        }
+    }
+
+    private fun startCameraPipeline() {
+        cameraEncoder?.configureAndStart(
+            camId = activeCameraId,
+            w = activeWidth,
+            h = activeHeight,
+            targetFps = activeFps,
+            targetBitrateKbps = activeBitrateKbps,
+            rotDeg = rotationDeg,
+        )
+    }
+
+    private fun currentCapsJson(): String {
+        return CapabilityProbe.buildCapabilitiesJson(
+            cameras = cameras,
+            activeCameraId = activeCameraId,
+            width = activeWidth,
+            height = activeHeight,
+            fps = activeFps,
+            bitrateKbps = activeBitrateKbps,
+            rotationDeg = rotationDeg,
+            orientationMode = orientationMode,
+            mirrorVideo = mirrorVideo,
+            torchOn = torchOn,
+            videoPaused = videoPaused,
+            audioMuted = audioMuted,
+        )
+    }
+
+    private fun startStreamConnection(overrideMode: String? = null, overrideHost: String? = null) {
+        if (!hasPermissions) {
+            checkOrRequestPermissions()
+            return
+        }
+        val cleanPin = pinText.trim()
+        if (cleanPin.length != 6 || !cleanPin.all { it.isDigit() }) {
+            diagnostic = DiagnosticBanner(
+                code = "CS-SEC-201",
+                title = "Enter 6-digit pairing PIN",
+                reason = "CamSpeak requires the 6-digit PIN displayed on your PC to establish X25519 encryption.",
+                suggestion = "Type the 6-digit PIN from CamSpeak PC, scan the QR code, or click Connect USB on the PC.",
+            )
+            return
+        }
+
+        val effectiveMode = overrideMode ?: mode
+        val port = portText.trim().toIntOrNull()?.takeIf { it in 1024..65535 } ?: 47820
+        val targetHost = if (effectiveMode == "usb") "127.0.0.1" else (overrideHost ?: hostIp.trim())
+        if (targetHost.isEmpty()) {
+            diagnostic = DiagnosticBanner(
+                code = "CS-NET-102",
+                title = "PC IP address is empty",
+                reason = "Wi-Fi mode needs the PC's local IPv4 address.",
+                suggestion = "Tap Find PC, Scan QR, or switch to USB mode.",
+            )
+            return
+        }
+
+        userManuallyDisconnected = false
+        mode = effectiveMode
+        if (effectiveMode == "wifi" && targetHost != "127.0.0.1") {
+            hostIp = targetHost
+        }
+        diagnostic = null
+        savePrefs()
+        qrScanning = false
+        cameraEncoder?.setQrScanEnabled(false)
+
+        val fgs = Intent(this, StreamForegroundService::class.java)
+            .putExtra(StreamForegroundService.EXTRA_STATUS, "Streaming to $targetHost:$port ($effectiveMode)")
+        ContextCompat.startForegroundService(this, fgs)
+
+        val deviceName = "${Build.MANUFACTURER} ${Build.MODEL}".trim()
+        CamSpeakNative.nativeConnect(
+            host = targetHost,
+            port = port,
+            pin = cleanPin,
+            transport = effectiveMode,
+            deviceName = deviceName,
+            model = Build.MODEL ?: "Android",
+            capsJson = currentCapsJson(),
+        )
+    }
+
+    private fun stopStreamConnection(reason: String, manual: Boolean) {
+        if (manual) {
+            userManuallyDisconnected = true
+        }
+        CamSpeakNative.nativeDisconnect(reason)
+        cameraEncoder?.setStreamingActive(false)
+        connectionState = "disconnected"
+        connectedHostName = ""
+        activeTransport = ""
+        rttMs = 0
+        bitrateKbps = 0
+        stopService(Intent(this, StreamForegroundService::class.java))
+    }
+
+    /**
+     * Cleanly terminates any active session, restarts Camera2+MediaCodec and AudioRecord,
+     * and establishes a fresh X25519 encrypted stream so any hiccup clears in one tap.
+     */
+    private fun reconnectStream() {
+        stopStreamConnection("Refreshing connection", manual = false)
+        diagnostic = null
+        startCameraPipeline()
+        audioCapturer?.stop()
+        audioCapturer?.start()
+        startStreamConnection()
+    }
+
+    private fun handleScannedQr(raw: String) {
+        if (!raw.startsWith("camspeak://pair")) return
+        val uri = Uri.parse(raw)
+        val qrHost = uri.getQueryParameter("host")
+        val qrPort = uri.getQueryParameter("port")
+        val qrPin = uri.getQueryParameter("pin")
+        if (!qrHost.isNullOrBlank() && !qrPin.isNullOrBlank()) {
+            mode = "wifi"
+            hostIp = qrHost
+            if (!qrPort.isNullOrBlank()) portText = qrPort
+            pinText = qrPin
+            qrScanning = false
+            cameraEncoder?.setQrScanEnabled(false)
+            savePrefs()
+            startStreamConnection(overrideMode = "wifi", overrideHost = qrHost)
+        }
+    }
+
+    private fun handleNativeEventJson(rawJson: String) {
+        try {
+            val obj = JSONObject(rawJson)
+            when (obj.optString("type")) {
+                "state" -> {
+                    val st = obj.optString("state", "disconnected")
+                    connectionState = st
+                    connectedHostName = obj.optString("host_name", "")
+                    activeTransport = obj.optString("transport", "")
+                    val isLive = st == "streaming"
+                    cameraEncoder?.setStreamingActive(isLive)
+                    if (!isLive && st == "disconnected") {
+                        stopService(Intent(this, StreamForegroundService::class.java))
+                    }
+                }
+                "stats" -> {
+                    rttMs = obj.optInt("rtt_ms", 0)
+                    bitrateKbps = obj.optInt("bitrate_kbps", 0)
+                    framesSent = obj.optLong("frames_sent", 0L)
+                }
+                "error" -> {
+                    val err = obj.optJSONObject("error")
+                    if (err != null) {
+                        val code = err.optString("code", "CS-ERR")
+                        // Stop auto-connect loop if PIN itself was rejected so we don't trigger rate-limit lockout.
+                        if (code == "CS-SEC-201" || code == "CS-SEC-204") {
+                            userManuallyDisconnected = true
+                        }
+                        diagnostic = DiagnosticBanner(
+                            code = code,
+                            title = err.optString("title", "Connection error"),
+                            reason = err.optString("reason", "Unknown failure"),
+                            suggestion = err.optString("suggestion", "Check connection and retry."),
+                        )
+                    }
+                }
+                "control" -> {
+                    val cmd = obj.optJSONObject("command") ?: return
+                    applyRemoteControl(cmd)
+                }
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun applyRemoteControl(cmd: JSONObject) {
+        when (cmd.optString("cmd")) {
+            "switch_camera" -> {
+                val targetId = cmd.optString("camera_id")
+                val found = cameras.firstOrNull { it.id == targetId }
+                if (found != null) {
+                    activeCameraId = found.id
+                    torchOn = false
+                    recomputeEffectiveRotation(pushCaps = false)
+                    startCameraPipeline()
+                    cameraEncoder?.setStreamingActive(connectionState == "streaming")
+                    CamSpeakNative.nativeSendControlAck(true, "Switched camera", currentCapsJson())
+                }
+            }
+            "set_video_format" -> {
+                activeWidth = cmd.optInt("width", activeWidth)
+                activeHeight = cmd.optInt("height", activeHeight)
+                activeFps = cmd.optInt("fps", activeFps)
+                activeBitrateKbps = cmd.optInt("bitrate_kbps", activeBitrateKbps)
+                startCameraPipeline()
+                cameraEncoder?.setStreamingActive(connectionState == "streaming")
+                CamSpeakNative.nativeSendControlAck(true, "Updated video format", currentCapsJson())
+            }
+            "set_orientation_mode" -> {
+                orientationMode = cmd.optString("mode", "auto")
+                savePrefs()
+                recomputeEffectiveRotation(pushCaps = false)
+                CamSpeakNative.nativeSendControlAck(true, "Updated orientation", currentCapsJson())
+            }
+            "set_rotation" -> {
+                orientationMode = "manual"
+                rotationDeg = cmd.optInt("degrees", 0)
+                cameraEncoder?.setRotation(rotationDeg)
+                savePrefs()
+                CamSpeakNative.nativeSendControlAck(true, "Updated rotation", currentCapsJson())
+            }
+            "set_mirror_video" -> {
+                mirrorVideo = cmd.optBoolean("enabled", false)
+                savePrefs()
+                CamSpeakNative.nativeSendControlAck(true, "Updated mirror", currentCapsJson())
+            }
+            "set_torch" -> {
+                torchOn = cmd.optBoolean("enabled", false)
+                cameraEncoder?.setTorch(torchOn)
+                CamSpeakNative.nativeSendControlAck(true, "Updated torch", currentCapsJson())
+            }
+            "trigger_autofocus" -> {
+                cameraEncoder?.triggerAutofocus()
+                CamSpeakNative.nativeSendControlAck(true, "Autofocus triggered", currentCapsJson())
+            }
+            "set_video_paused" -> {
+                videoPaused = cmd.optBoolean("paused", false)
+                cameraEncoder?.setVideoPaused(videoPaused)
+                CamSpeakNative.nativeSendControlAck(true, "Updated video pause", currentCapsJson())
+            }
+            "set_audio_muted" -> {
+                audioMuted = cmd.optBoolean("muted", false)
+                audioCapturer?.setMuted(audioMuted)
+                CamSpeakNative.nativeSendControlAck(true, "Updated mic mute", currentCapsJson())
+            }
+            "request_keyframe" -> {
+                cameraEncoder?.requestKeyframe()
+            }
+            "query_capabilities" -> {
+                CamSpeakNative.nativeSendCapabilities(currentCapsJson())
+            }
+            "reconnect" -> {
+                reconnectStream()
+            }
+        }
+    }
+
+    private fun cycleCamera() {
+        if (cameras.size < 2) return
+        val idx = cameras.indexOfFirst { it.id == activeCameraId }.coerceAtLeast(0)
+        val next = cameras[(idx + 1) % cameras.size]
+        activeCameraId = next.id
+        torchOn = false
+        recomputeEffectiveRotation(pushCaps = false)
+        startCameraPipeline()
+        if (connectionState == "streaming") {
+            cameraEncoder?.setStreamingActive(true)
+            CamSpeakNative.nativeSendCapabilities(currentCapsJson())
+        }
+    }
+
+    private fun cycleOrientationMode() {
+        orientationMode = when (orientationMode) {
+            "auto" -> "landscape"
+            "landscape" -> "portrait"
+            else -> "auto"
+        }
+        savePrefs()
+        recomputeEffectiveRotation(pushCaps = true)
+    }
+
+    private fun cycleResolution() {
+        val cam = activeCameraInfo() ?: return
+        val list = cam.resolutions
+        if (list.size < 2) return
+        val curIdx = list.indexOfFirst { it.width == activeWidth && it.height == activeHeight }.coerceAtLeast(0)
+        val next = list[(curIdx + 1) % list.size]
+        activeWidth = next.width
+        activeHeight = next.height
+        activeBitrateKbps = if (activeWidth >= 1920) 6500 else 4500
+        startCameraPipeline()
+        if (connectionState == "streaming") {
+            cameraEncoder?.setStreamingActive(true)
+            CamSpeakNative.nativeSendCapabilities(currentCapsJson())
+        }
+    }
+
+    @Composable
+    private fun CamSpeakPhoneScreen() {
+        val scope = rememberCoroutineScope()
+        val colors = MaterialTheme.colorScheme
+        val scroll = rememberScrollState()
+        var overflowOpen by remember { mutableStateOf(false) }
+
+        // Poll structured Rust JNI events smoothly on main UI loop.
+        LaunchedEffect(Unit) {
+            while (true) {
+                while (true) {
+                    val ev = CamSpeakNative.nativePollEvent() ?: break
+                    handleNativeEventJson(ev)
+                }
+                delay(80)
+            }
+        }
+
+        // Seamless zero-friction Auto-Connect loop:
+        // Whenever opened (after first pairing), probes USB tunnel first then Wi-Fi LAN so opening
+        // Google Meet + opening CamSpeak on Android connects automatically in under a second.
+        LaunchedEffect(hasPermissions, autoConnectEnabled, userManuallyDisconnected, pinText) {
+            if (!hasPermissions || !autoConnectEnabled || userManuallyDisconnected) return@LaunchedEffect
+            if (pinText.trim().length != 6) return@LaunchedEffect
+
+            delay(550)
+            while (autoConnectEnabled && !userManuallyDisconnected) {
+                if (connectionState == "disconnected" && !qrScanning) {
+                    val port = portText.trim().toIntOrNull()?.takeIf { it in 1024..65535 } ?: 47820
+
+                    // 1. Prefer USB ADB tunnel immediately if cable is connected.
+                    val usbReady = withContext(Dispatchers.IO) {
+                        CamSpeakNative.nativeProbeTcp("127.0.0.1", port, 180)
+                    }
+                    if (usbReady && connectionState == "disconnected" && !userManuallyDisconnected) {
+                        startStreamConnection(overrideMode = "usb", overrideHost = "127.0.0.1")
+                        delay(3500)
+                        continue
+                    }
+
+                    // 2. Otherwise probe last known Wi-Fi PC IP cleanly.
+                    val savedIp = hostIp.trim()
+                    val wifiDirect = if (savedIp.isNotEmpty() && savedIp != "127.0.0.1") {
+                        withContext(Dispatchers.IO) {
+                            CamSpeakNative.nativeProbeTcp(savedIp, port, 320)
+                        }
+                    } else false
+
+                    if (wifiDirect && connectionState == "disconnected" && !userManuallyDisconnected) {
+                        startStreamConnection(overrideMode = "wifi", overrideHost = savedIp)
+                        delay(3500)
+                        continue
+                    }
+
+                    // 3. Fallback: auto-discover PC over UDP LAN broadcast if DHCP IP changed.
+                    val discJson = withContext(Dispatchers.IO) {
+                        CamSpeakNative.nativeDiscoverLanPc(650)
+                    }
+                    try {
+                        val arr = JSONArray(discJson)
+                        if (arr.length() > 0 && connectionState == "disconnected" && !userManuallyDisconnected) {
+                            val first = arr.getJSONObject(0)
+                            val foundIp = first.optString("ip", "")
+                            val foundPort = first.optInt("port", port)
+                            if (foundIp.isNotBlank()) {
+                                portText = foundPort.toString()
+                                startStreamConnection(overrideMode = "wifi", overrideHost = foundIp)
+                                delay(3500)
+                                continue
+                            }
+                        }
+                    } catch (_: Exception) {
+                    }
+                }
+                delay(2200)
+            }
+        }
+
+        Scaffold(
+            containerColor = colors.background,
+            topBar = {
+                Surface(
+                    color = colors.surface,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .statusBarsPadding()
+                                .padding(horizontal = 16.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                CamSpeakMarkIcon(modifier = Modifier.size(28.dp))
+                                Text(
+                                    text = "CamSpeak",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = colors.onSurface,
+                                )
+                            }
+
+                            val isLive = connectionState == "streaming"
+                            val statusDotColor = when (connectionState) {
+                                "streaming" -> colors.primary
+                                "connecting" -> CamSpeakPalette.WarnDark
+                                else -> colors.onSurfaceVariant
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(colors.surfaceVariant)
+                                    .border(
+                                        1.dp,
+                                        if (isLive) colors.primary else colors.outline,
+                                        RoundedCornerShape(6.dp),
+                                    )
+                                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(7.dp)
+                                        .clip(CircleShape)
+                                        .background(statusDotColor)
+                                )
+                                Text(
+                                    text = when (connectionState) {
+                                        "streaming" -> "${activeTransport.uppercase()} · E2EE"
+                                        "connecting" -> "Pairing..."
+                                        else -> if (autoConnectEnabled && pinText.length == 6) "Auto-ready" else "Ready"
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = colors.onSurface,
+                                )
+                            }
+                        }
+                        HorizontalDivider(color = colors.outline, thickness = 1.dp)
+                    }
+                }
+            },
+        ) { innerPad ->
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPad)
+                    .navigationBarsPadding()
+                    .verticalScroll(scroll)
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                if (!hasPermissions) {
+                    Surface(
+                        color = colors.surface,
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.dp, colors.outline),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                "Permissions needed",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = colors.onSurface,
+                            )
+                            Text(
+                                "CamSpeak needs Camera and Microphone access to stream your phone directly to Windows.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.onSurfaceVariant,
+                            )
+                            Button(
+                                onClick = { checkOrRequestPermissions() },
+                                shape = RoundedCornerShape(6.dp),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Text("Grant camera and mic access")
+                            }
+                        }
+                    }
+                }
+
+                // Focal Live Viewfinder Card
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(232.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(Color(0xFF101418))
+                        .border(1.dp, colors.outline, RoundedCornerShape(8.dp))
+                        .clickable { cameraEncoder?.triggerAutofocus() },
+                ) {
+                    if (hasPermissions) {
+                        AndroidView(
+                            modifier = Modifier.fillMaxSize(),
+                            factory = { ctx ->
+                                TextureView(ctx).apply {
+                                    val textureView = this
+                                    surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                                        override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
+                                            cameraEncoder?.setPreviewTexture(st)
+                                            updatePreviewTransform(textureView, w, h)
+                                        }
+                                        override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {
+                                            updatePreviewTransform(textureView, w, h)
+                                        }
+                                        override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                                            cameraEncoder?.setPreviewTexture(null)
+                                            return true
+                                        }
+                                        override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
+                                    }
+                                }
+                            },
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        val orientTag = when (orientationMode) {
+                            "landscape" -> "16:9"
+                            "portrait" -> "9:16"
+                            "auto" -> "Auto ${rotationDeg}°"
+                            else -> "${rotationDeg}°"
+                        }
+                        OverlayChip(
+                            text = if (qrScanning) "Point at PC QR code" else "${activeWidth}x${activeHeight} · $orientTag"
+                        )
+                        if (connectionState == "streaming") {
+                            OverlayChip(text = "$bitrateKbps kbps · ${rttMs}ms")
+                        }
+                    }
+
+                    if (videoPaused) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(Color(0xCC101418)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = "Camera paused · Privacy slate active",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = Color(0xFFFDE68A),
+                            )
+                        }
+                    }
+
+                    if (qrScanning) {
+                        Box(
+                            modifier = Modifier
+                                .size(148.dp)
+                                .align(Alignment.Center)
+                                .border(2.dp, CamSpeakPalette.AccentDark, RoundedCornerShape(8.dp)),
+                        )
+                    }
+                }
+
+                // Audio VU meter + Minimal Primary Strip + Three-Dot Overflow Menu
+                Surface(
+                    color = colors.surface,
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(1.dp, colors.outline),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Text(
+                                text = if (audioMuted) "Mic muted" else "Mic level",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (audioMuted) colors.error else colors.onSurfaceVariant,
+                            )
+                            AudioVuBar(
+                                level = if (audioMuted) 0f else audioLevel,
+                                accent = colors.primary,
+                                track = colors.surfaceVariant,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(10.dp),
+                            )
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            CompactControlButton(
+                                label = "Flip lens",
+                                active = false,
+                                modifier = Modifier.weight(1f),
+                                onClick = { cycleCamera() },
+                            )
+                            CompactControlButton(
+                                label = if (videoPaused) "Resume" else "Pause",
+                                active = videoPaused,
+                                modifier = Modifier.weight(1f),
+                                onClick = {
+                                    videoPaused = !videoPaused
+                                    cameraEncoder?.setVideoPaused(videoPaused)
+                                    if (connectionState == "streaming") {
+                                        CamSpeakNative.nativeSendCapabilities(currentCapsJson())
+                                    }
+                                },
+                            )
+                            CompactControlButton(
+                                label = if (audioMuted) "Unmute" else "Mute",
+                                active = audioMuted,
+                                danger = audioMuted,
+                                modifier = Modifier.weight(1f),
+                                onClick = {
+                                    audioMuted = !audioMuted
+                                    audioCapturer?.setMuted(audioMuted)
+                                    if (connectionState == "streaming") {
+                                        CamSpeakNative.nativeSendCapabilities(currentCapsJson())
+                                    }
+                                },
+                            )
+
+                            // Crisp three-dot menu hiding Orientation, Rotate, Mirror, Torch, Quality, Auto-connect, Reconnect & Updates
+                            Box {
+                                Box(
+                                    modifier = Modifier
+                                        .size(width = 38.dp, height = 34.dp)
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(if (overflowOpen) colors.surfaceVariant else Color.Transparent)
+                                        .border(1.dp, colors.outline, RoundedCornerShape(6.dp))
+                                        .clickable { overflowOpen = true },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text = "\u22EE",
+                                        fontSize = 18.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = colors.onSurface,
+                                    )
+                                }
+
+                                DropdownMenu(
+                                    expanded = overflowOpen,
+                                    onDismissRequest = { overflowOpen = false },
+                                    containerColor = colors.surface,
+                                ) {
+                                    val orientLabel = when (orientationMode) {
+                                        "landscape" -> "Horizontal 16:9"
+                                        "portrait" -> "Vertical 9:16"
+                                        "auto" -> "Auto sensor"
+                                        else -> "Manual ${rotationDeg}°"
+                                    }
+                                    DropdownMenuItem(
+                                        text = { Text("Orientation: $orientLabel") },
+                                        onClick = {
+                                            cycleOrientationMode()
+                                            overflowOpen = false
+                                        },
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Rotate 90° (now ${rotationDeg}°)") },
+                                        onClick = {
+                                            orientationMode = "manual"
+                                            rotationDeg = (rotationDeg + 90) % 360
+                                            cameraEncoder?.setRotation(rotationDeg)
+                                            savePrefs()
+                                            if (connectionState == "streaming") {
+                                                CamSpeakNative.nativeSendCapabilities(currentCapsJson())
+                                            }
+                                            overflowOpen = false
+                                        },
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Mirror video: ${if (mirrorVideo) "On" else "Off"}") },
+                                        onClick = {
+                                            mirrorVideo = !mirrorVideo
+                                            savePrefs()
+                                            if (connectionState == "streaming") {
+                                                CamSpeakNative.nativeSendCapabilities(currentCapsJson())
+                                            }
+                                            overflowOpen = false
+                                        },
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Flashlight torch: ${if (torchOn) "On" else "Off"}") },
+                                        onClick = {
+                                            torchOn = !torchOn
+                                            cameraEncoder?.setTorch(torchOn)
+                                            if (connectionState == "streaming") {
+                                                CamSpeakNative.nativeSendCapabilities(currentCapsJson())
+                                            }
+                                            overflowOpen = false
+                                        },
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Quality: ${activeWidth}x${activeHeight} · ${activeFps}fps") },
+                                        onClick = {
+                                            cycleResolution()
+                                            overflowOpen = false
+                                        },
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Auto-connect: ${if (autoConnectEnabled) "On" else "Off"}") },
+                                        onClick = {
+                                            autoConnectEnabled = !autoConnectEnabled
+                                            if (autoConnectEnabled) userManuallyDisconnected = false
+                                            savePrefs()
+                                            overflowOpen = false
+                                        },
+                                    )
+                                    HorizontalDivider(color = colors.outline)
+                                    DropdownMenuItem(
+                                        text = { Text("Reconnect stream") },
+                                        onClick = {
+                                            overflowOpen = false
+                                            reconnectStream()
+                                        },
+                                    )
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                if (checkingUpdates) "Checking Cloudflare..."
+                                                else "Check for updates (v${BuildConfig.VERSION_NAME})"
+                                            )
+                                        },
+                                        onClick = {
+                                            overflowOpen = false
+                                            checkingUpdates = true
+                                            updateStatusNote = "Checking Cloudflare for updates..."
+                                            scope.launch {
+                                                val res = withContext(Dispatchers.IO) {
+                                                    UpdateManager.checkForUpdate()
+                                                }
+                                                checkingUpdates = false
+                                                res.onSuccess { info ->
+                                                    updateInfo = info
+                                                    updateStatusNote = if (info.updateAvailable) {
+                                                        "Update v${info.latestVersion} available: ${info.notes}"
+                                                    } else {
+                                                        "Up to date on CamSpeak v${info.currentVersion}."
+                                                    }
+                                                }.onFailure { err ->
+                                                    updateStatusNote = null
+                                                    diagnostic = DiagnosticBanner(
+                                                        code = "CS-UPD-901",
+                                                        title = "Could not check for updates",
+                                                        reason = err.message ?: "Network error",
+                                                        suggestion = "Verify internet access and try again.",
+                                                    )
+                                                }
+                                            }
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Update availability / status card (only appears after user checks for updates)
+                if (updateStatusNote != null) {
+                    Surface(
+                        color = colors.surface,
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(
+                            1.dp,
+                            if (updateInfo?.updateAvailable == true) colors.primary else colors.outline,
+                        ),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = "Software update",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = colors.onSurface,
+                                )
+                                Text(
+                                    text = "Dismiss",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = colors.onSurfaceVariant,
+                                    modifier = Modifier.clickable { updateStatusNote = null },
+                                )
+                            }
+                            Text(
+                                text = updateStatusNote ?: "",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.onSurfaceVariant,
+                            )
+                            val avail = updateInfo
+                            if (avail != null && avail.updateAvailable) {
+                                Button(
+                                    enabled = !installingUpdate,
+                                    onClick = {
+                                        installingUpdate = true
+                                        updateStatusNote = "Downloading and verifying SHA-256..."
+                                        scope.launch {
+                                            val dl = withContext(Dispatchers.IO) {
+                                                UpdateManager.downloadAndPromptInstall(this@MainActivity, avail)
+                                            }
+                                            installingUpdate = false
+                                            dl.onSuccess { msg ->
+                                                updateStatusNote = msg
+                                            }.onFailure { err ->
+                                                diagnostic = DiagnosticBanner(
+                                                    code = "CS-UPD-902",
+                                                    title = "Update download failed",
+                                                    reason = err.message ?: "Verification failed",
+                                                    suggestion = "Retry Check for updates or download from GitHub.",
+                                                )
+                                            }
+                                        }
+                                    },
+                                    shape = RoundedCornerShape(6.dp),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Text(if (installingUpdate) "Verifying..." else "Download and install v${avail.latestVersion}")
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Connection & Pairing Card
+                Surface(
+                    color = colors.surface,
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(1.dp, colors.outline),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "PC connection",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = colors.onSurface,
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                ModeTab(
+                                    label = "USB cable",
+                                    selected = mode == "usb",
+                                    onClick = {
+                                        mode = "usb"
+                                        savePrefs()
+                                    },
+                                )
+                                ModeTab(
+                                    label = "Wi-Fi LAN",
+                                    selected = mode == "wifi",
+                                    onClick = {
+                                        mode = "wifi"
+                                        savePrefs()
+                                    },
+                                )
+                            }
+                        }
+
+                        if (mode == "usb") {
+                            Text(
+                                text = "USB mode tunnels over 127.0.0.1:$portText with ~2ms latency. With Auto-connect on, opening CamSpeak links automatically over USB or Wi-Fi.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.onSurfaceVariant,
+                            )
+                        } else {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                OutlinedTextField(
+                                    value = hostIp,
+                                    onValueChange = { hostIp = it },
+                                    label = { Text("PC IP address") },
+                                    singleLine = true,
+                                    textStyle = MaterialTheme.typography.labelSmall.copy(fontSize = 13.sp),
+                                    modifier = Modifier.weight(1.6f),
+                                )
+                                OutlinedTextField(
+                                    value = portText,
+                                    onValueChange = { portText = it.filter { ch -> ch.isDigit() }.take(5) },
+                                    label = { Text("Port") },
+                                    singleLine = true,
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                    textStyle = MaterialTheme.typography.labelSmall.copy(fontSize = 13.sp),
+                                    modifier = Modifier.weight(0.9f),
+                                )
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                OutlinedButton(
+                                    onClick = {
+                                        qrScanning = !qrScanning
+                                        cameraEncoder?.setQrScanEnabled(qrScanning)
+                                    },
+                                    shape = RoundedCornerShape(6.dp),
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Text(if (qrScanning) "Cancel QR" else "Scan QR")
+                                }
+                                OutlinedButton(
+                                    enabled = !discovering,
+                                    onClick = {
+                                        discovering = true
+                                        scope.launch {
+                                            val json = withContext(Dispatchers.IO) {
+                                                CamSpeakNative.nativeDiscoverLanPc(1100)
+                                            }
+                                            val parsed = mutableListOf<DiscoveredPc>()
+                                            try {
+                                                val arr = JSONArray(json)
+                                                for (i in 0 until arr.length()) {
+                                                    val it = arr.getJSONObject(i)
+                                                    parsed.add(
+                                                        DiscoveredPc(
+                                                            hostName = it.optString("host_name", "PC"),
+                                                            ip = it.optString("ip", ""),
+                                                            port = it.optInt("port", 47820),
+                                                        )
+                                                    )
+                                                }
+                                            } catch (_: Exception) {
+                                            }
+                                            discoveredPcs = parsed
+                                            discovering = false
+                                            if (parsed.isEmpty()) {
+                                                diagnostic = DiagnosticBanner(
+                                                    code = "CS-NET-102",
+                                                    title = "No CamSpeak PC found on Wi-Fi",
+                                                    reason = "No LAN discovery reply received on UDP port 47822.",
+                                                    suggestion = "Ensure CamSpeak PC is running on the same Wi-Fi, or type its IP / scan QR.",
+                                                )
+                                            } else {
+                                                diagnostic = null
+                                                val first = parsed.first()
+                                                hostIp = first.ip
+                                                portText = first.port.toString()
+                                                savePrefs()
+                                            }
+                                        }
+                                    },
+                                    shape = RoundedCornerShape(6.dp),
+                                    modifier = Modifier.weight(1f),
+                                ) {
+                                    Text(if (discovering) "Scanning..." else "Find PC")
+                                }
+                            }
+
+                            if (discoveredPcs.isNotEmpty()) {
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    for (pc in discoveredPcs) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(6.dp))
+                                                .background(colors.surfaceVariant)
+                                                .clickable {
+                                                    hostIp = pc.ip
+                                                    portText = pc.port.toString()
+                                                    savePrefs()
+                                                }
+                                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically,
+                                        ) {
+                                            Text(pc.hostName, style = MaterialTheme.typography.labelMedium)
+                                            Text(
+                                                "${pc.ip}:${pc.port}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = colors.onSurfaceVariant,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // 6-digit PIN + Connect / Reconnect / Disconnect row
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            OutlinedTextField(
+                                value = pinText,
+                                onValueChange = { pinText = it.filter { ch -> ch.isDigit() }.take(6) },
+                                label = { Text("6-digit PIN") },
+                                singleLine = true,
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                textStyle = MaterialTheme.typography.labelSmall.copy(
+                                    fontSize = 15.sp,
+                                    letterSpacing = 2.sp,
+                                ),
+                                modifier = Modifier.weight(1f),
+                            )
+
+                            val active = connectionState == "streaming" || connectionState == "connecting"
+                            Button(
+                                onClick = {
+                                    if (active) stopStreamConnection("User stopped stream", manual = true)
+                                    else startStreamConnection()
+                                },
+                                shape = RoundedCornerShape(6.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = if (active) colors.error else colors.primary,
+                                    contentColor = if (active) Color.White else colors.onPrimary,
+                                ),
+                                modifier = Modifier
+                                    .weight(1.1f)
+                                    .height(54.dp),
+                            ) {
+                                Text(
+                                    text = when (connectionState) {
+                                        "streaming" -> "Disconnect"
+                                        "connecting" -> "Cancel"
+                                        else -> "Start stream"
+                                    },
+                                    fontFamily = PlusJakartaSans,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                            }
+                        }
+
+                        if (connectionState == "streaming" && connectedHostName.isNotEmpty()) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = "Connected to $connectedHostName · $framesSent frames",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = colors.primary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Text(
+                                    text = "Reconnect",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = colors.onSurface,
+                                    modifier = Modifier
+                                        .padding(start = 8.dp)
+                                        .clip(RoundedCornerShape(4.dp))
+                                        .border(1.dp, colors.outline, RoundedCornerShape(4.dp))
+                                        .clickable { reconnectStream() }
+                                        .padding(horizontal = 8.dp, vertical = 3.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Actionable Error / Diagnostic Banner
+                diagnostic?.let { err ->
+                    Surface(
+                        color = colors.surface,
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.dp, colors.error),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    text = err.title,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = colors.error,
+                                )
+                                Text(
+                                    text = err.code,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = colors.onSurfaceVariant,
+                                )
+                            }
+                            Text(
+                                text = err.reason,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.onSurface,
+                            )
+                            Text(
+                                text = "Fix: ${err.suggestion}",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.Medium,
+                                color = colors.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun updatePreviewTransform(view: TextureView, viewW: Int, viewH: Int) {
+        if (viewW == 0 || viewH == 0 || activeWidth == 0 || activeHeight == 0) return
+        val matrix = Matrix()
+        val cx = viewW / 2f
+        val cy = viewH / 2f
+        val viewAspect = viewW.toFloat() / viewH.toFloat()
+        val camAspect = activeHeight.toFloat() / activeWidth.toFloat()
+        val scaleX: Float
+        val scaleY: Float
+        if (viewAspect > camAspect) {
+            scaleX = 1f
+            scaleY = viewAspect / camAspect
+        } else {
+            scaleX = camAspect / viewAspect
+            scaleY = 1f
+        }
+        matrix.setScale(scaleX, scaleY, cx, cy)
+        view.setTransform(matrix)
+    }
+}
+
+@Composable
+private fun OverlayChip(text: String) {
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(6.dp))
+            .background(Color(0xCC101418))
+            .border(1.dp, Color(0x2EFFFFFF), RoundedCornerShape(6.dp))
+            .padding(horizontal = 8.dp, vertical = 4.dp),
+    ) {
+        Text(
+            text = text,
+            fontFamily = JetBrainsMono,
+            fontSize = 11.sp,
+            color = Color(0xFFEEF2F6),
+        )
+    }
+}
+
+@Composable
+private fun ModeTab(label: String, selected: Boolean, onClick: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(6.dp))
+            .background(if (selected) colors.surfaceVariant else Color.Transparent)
+            .border(
+                1.dp,
+                if (selected) colors.primary else colors.outline,
+                RoundedCornerShape(6.dp),
+            )
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 5.dp),
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium,
+            color = if (selected) colors.onSurface else colors.onSurfaceVariant,
+        )
+    }
+}
+
+@Composable
+private fun CompactControlButton(
+    label: String,
+    active: Boolean,
+    danger: Boolean = false,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    val borderCol = when {
+        danger -> colors.error
+        active -> colors.primary
+        else -> colors.outline
+    }
+    Box(
+        modifier = modifier
+            .height(34.dp)
+            .clip(RoundedCornerShape(6.dp))
+            .background(if (active) colors.surfaceVariant else Color.Transparent)
+            .border(1.dp, borderCol, RoundedCornerShape(6.dp))
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium,
+            color = if (danger) colors.error else colors.onSurface,
+            maxLines = 1,
+        )
+    }
+}
+
+@Composable
+private fun AudioVuBar(
+    level: Float,
+    accent: Color,
+    track: Color,
+    modifier: Modifier = Modifier,
+) {
+    Canvas(modifier = modifier) {
+        val segments = 24
+        val gap = 3.dp.toPx()
+        val segW = (size.width - gap * (segments - 1)) / segments
+        val lit = (level.coerceIn(0f, 1f) * segments).toInt()
+        for (i in 0 until segments) {
+            val col = when {
+                i >= lit -> track
+                i >= 20 -> Color(0xFFDC2626)
+                i >= 15 -> Color(0xFFD97706)
+                else -> accent
+            }
+            drawRoundRect(
+                color = col,
+                topLeft = Offset(i * (segW + gap), 0f),
+                size = Size(segW.coerceAtLeast(2f), size.height),
+                cornerRadius = CornerRadius(2.dp.toPx(), 2.dp.toPx()),
+            )
+        }
+    }
+}
+
+@Composable
+private fun CamSpeakMarkIcon(modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier) {
+        val s = size.minDimension
+        drawRoundRect(
+            color = Color(0xFF13181D),
+            size = Size(s, s),
+            cornerRadius = CornerRadius(s * 0.24f, s * 0.24f),
+        )
+        drawRoundRect(
+            color = Color(0xFF26313B),
+            size = Size(s, s),
+            cornerRadius = CornerRadius(s * 0.24f, s * 0.24f),
+            style = Stroke(width = s * 0.035f),
+        )
+        val cx = s * 0.43f
+        val cy = s * 0.50f
+        drawCircle(
+            color = Color(0xFFF3F6F8),
+            radius = s * 0.20f,
+            center = Offset(cx, cy),
+            style = Stroke(width = s * 0.065f),
+        )
+        drawCircle(
+            color = Color(0xFF10B981),
+            radius = s * 0.072f,
+            center = Offset(cx, cy),
+        )
+        drawArc(
+            color = Color(0xFF10B981),
+            startAngle = -42f,
+            sweepAngle = 84f,
+            useCenter = false,
+            topLeft = Offset(s * 0.50f, s * 0.30f),
+            size = Size(s * 0.28f, s * 0.40f),
+            style = Stroke(width = s * 0.058f, cap = StrokeCap.Round),
+        )
+        drawArc(
+            color = Color(0x7810B981),
+            startAngle = -42f,
+            sweepAngle = 84f,
+            useCenter = false,
+            topLeft = Offset(s * 0.55f, s * 0.21f),
+            size = Size(s * 0.34f, s * 0.58f),
+            style = Stroke(width = s * 0.052f, cap = StrokeCap.Round),
+        )
+    }
+}

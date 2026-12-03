@@ -1,0 +1,21 @@
+[package]
+name = "camspeak-android-jni"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "camspeak_jni"
+crate-type = ["cdylib"]
+
+[dependencies]
+camspeak-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+parking_lot.workspace = true
+hex.workspace = true
+jni = "0.21"
+log = "0.4"
+
+[target.'cfg(target_os = "android")'.dependencies]
+android_logger = "0.14"
