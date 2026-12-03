@@ -58,6 +58,7 @@ pub struct H264Decoder {
     out_stride: usize,
     out_sample_size: usize,
     needs_keyframe: bool,
+    last_sps_pps: Vec<u8>,
 }
 
 impl H264Decoder {
@@ -90,6 +91,7 @@ impl H264Decoder {
                 out_stride: width.max(320) as usize,
                 out_sample_size: (width.max(320) as usize) * (height.max(240) as usize) * 3 / 2,
                 needs_keyframe: true,
+                last_sps_pps: Vec::new(),
             };
             dec.configure_types()?;
             Ok(dec)
@@ -97,14 +99,30 @@ impl H264Decoder {
     }
 
     pub fn update_config(&mut self, width: u32, height: u32, fps: u32, sps_pps: &[u8]) -> Result<()> {
-        self.param_cache.ingest(sps_pps);
-        if width != self.input_width || height != self.input_height || fps != self.input_fps {
+        if !sps_pps.is_empty() {
+            self.param_cache.ingest(sps_pps);
+        }
+        let dims_changed =
+            width != self.input_width || height != self.input_height || fps != self.input_fps;
+        let codec_changed = !sps_pps.is_empty() && sps_pps != self.last_sps_pps.as_slice();
+        if !sps_pps.is_empty() {
+            self.last_sps_pps.clear();
+            self.last_sps_pps.extend_from_slice(sps_pps);
+        }
+        if dims_changed {
             self.input_width = width.max(320);
             self.input_height = height.max(240);
             self.input_fps = fps.clamp(15, 60);
             unsafe {
                 let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
                 self.configure_types()?;
+            }
+            self.needs_keyframe = true;
+        } else if codec_changed {
+            // Switching between two 1280x720 encoders (e.g. Camera -> Screen Share) changes SPS/PPS;
+            // flush MFT reference frames so decoding resumes cleanly on the next IDR frame.
+            unsafe {
+                let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
             }
             self.needs_keyframe = true;
         }

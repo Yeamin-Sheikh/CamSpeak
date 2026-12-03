@@ -27,7 +27,7 @@ use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
@@ -84,7 +84,6 @@ enum DecodeMsg {
         annex_b: Vec<u8>,
         pts_us: u64,
     },
-    SetRotation(u16),
     Shutdown,
 }
 
@@ -469,6 +468,11 @@ async fn handle_client(
         session_id
     );
 
+    // Shared lock-free active rotation angle so rotation updates from ClientHello,
+    // VideoConfig, DeviceCapabilities, ControlAck, or PC UI can NEVER be dropped when
+    // the 4-frame decode queue is busy.
+    let active_rotation = Arc::new(AtomicU16::new(0));
+
     // Register active control sender & telemetry
     let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<ControlCommand>();
     *state.control_tx.lock() = Some(ctrl_tx);
@@ -484,6 +488,10 @@ async fn handle_client(
         tel.frames_decoded = 0;
         tel.frames_dropped = 0;
         if let Some(caps) = hello.capabilities.clone() {
+            let rot = (caps.rotation_deg / 90) * 90 % 360;
+            active_rotation.store(rot, Ordering::Release);
+            state.config.lock().mirror_output = caps.mirror_video;
+            *state.local_video_paused.lock() = caps.video_paused;
             tel.video_width = caps.active_width;
             tel.video_height = caps.active_height;
             tel.video_paused = caps.video_paused;
@@ -495,10 +503,11 @@ async fn handle_client(
     let (dec_tx, dec_rx) = std::sync::mpsc::sync_channel::<DecodeMsg>(4);
     let dec_state = state.clone();
     let dec_vcam = vcam.clone();
+    let dec_rot = active_rotation.clone();
     std::thread::Builder::new()
         .name("camspeak-h264-decode".into())
         .spawn(move || {
-            run_decode_worker(dec_rx, dec_state, dec_vcam);
+            run_decode_worker(dec_rx, dec_state, dec_vcam, dec_rot);
         })
         .expect("spawn decode worker");
 
@@ -568,6 +577,8 @@ async fn handle_client(
                 match hdr.msg_type {
                     MessageType::VideoConfig => {
                         if let Ok(meta) = VideoConfigMeta::decode(&plaintext) {
+                            let rot = (meta.rotation_deg / 90) * 90 % 360;
+                            active_rotation.store(rot, Ordering::Release);
                             let sps_pps = plaintext[VideoConfigMeta::SIZE..].to_vec();
                             let _ = dec_tx.send(DecodeMsg::Config { meta, sps_pps });
                         }
@@ -596,8 +607,8 @@ async fn handle_client(
                     MessageType::ControlAck => {
                         if let Ok(ack) = serde_json::from_slice::<ControlAckPayload>(&plaintext) {
                             if let Some(caps) = ack.capabilities {
-                                let rot = caps.rotation_deg;
-                                let _ = dec_tx.try_send(DecodeMsg::SetRotation(rot));
+                                let rot = (caps.rotation_deg / 90) * 90 % 360;
+                                active_rotation.store(rot, Ordering::Release);
                                 state.config.lock().mirror_output = caps.mirror_video;
                                 state.set_capabilities(caps);
                             }
@@ -608,8 +619,8 @@ async fn handle_client(
                     }
                     MessageType::DeviceCapabilities => {
                         if let Ok(caps) = serde_json::from_slice::<DeviceCapabilitiesPayload>(&plaintext) {
-                            let rot = caps.rotation_deg;
-                            let _ = dec_tx.try_send(DecodeMsg::SetRotation(rot));
+                            let rot = (caps.rotation_deg / 90) * 90 % 360;
+                            active_rotation.store(rot, Ordering::Release);
                             state.config.lock().mirror_output = caps.mirror_video;
                             *state.local_video_paused.lock() = caps.video_paused;
                             if caps.video_paused {
@@ -649,7 +660,8 @@ async fn handle_client(
             // Outbound encrypted control commands triggered by PC UI or CLI
             Some(cmd) = ctrl_rx.recv() => {
                 if let ControlCommand::SetRotation { degrees } = cmd {
-                    let _ = dec_tx.try_send(DecodeMsg::SetRotation(degrees));
+                    let rot = (degrees / 90) * 90 % 360;
+                    active_rotation.store(rot, Ordering::Release);
                 }
                 if let ControlCommand::SetVideoPaused { paused } = cmd {
                     *state.local_video_paused.lock() = paused;
@@ -706,6 +718,7 @@ fn run_decode_worker(
     rx: std::sync::mpsc::Receiver<DecodeMsg>,
     state: Arc<AppState>,
     vcam: Arc<VcamHost>,
+    active_rotation: Arc<AtomicU16>,
 ) {
     use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFShutdown, MFStartup, MFSTARTUP_FULL};
     use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
@@ -717,7 +730,6 @@ fn run_decode_worker(
 
     let mut decoder: Option<H264Decoder> = None;
     let mut active_fps: u32 = 30;
-    let mut rotation_deg: u16 = 0;
     let mut fps_counter: u32 = 0;
     let mut fps_window = Instant::now();
     let mut last_preview_push = Instant::now() - Duration::from_secs(1);
@@ -727,12 +739,9 @@ fn run_decode_worker(
     while let Ok(msg) = rx.recv() {
         match msg {
             DecodeMsg::Shutdown => break,
-            DecodeMsg::SetRotation(deg) => {
-                rotation_deg = (deg / 90) * 90 % 360;
-            }
             DecodeMsg::Config { meta, sps_pps } => {
                 active_fps = (meta.fps as u32).clamp(15, 60);
-                rotation_deg = (meta.rotation_deg / 90) * 90 % 360;
+                active_rotation.store((meta.rotation_deg / 90) * 90 % 360, Ordering::Release);
                 if decoder.is_none() {
                     match H264Decoder::new(meta.width, meta.height, active_fps) {
                         Ok(mut d) => {
@@ -767,6 +776,7 @@ fn run_decode_worker(
                 if let Some(ref mut dec) = decoder {
                     match dec.decode_annex_b(&annex_b, pts_us) {
                         Ok(frames) => {
+                            let rotation_deg = active_rotation.load(Ordering::Acquire);
                             for frame in frames {
                                 let (fw, fh, mut nv12_ready) = if rotation_deg != 0 {
                                     rotate_nv12(&frame.nv12, frame.width, frame.height, rotation_deg)

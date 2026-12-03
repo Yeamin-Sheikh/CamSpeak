@@ -20,6 +20,7 @@ class AudioCapturer(
 ) {
     private val running = AtomicBoolean(false)
     private val muted = AtomicBoolean(false)
+    @Suppress("PLATFORM_CLASS_MAPPED_TO_KOTLIN")
     private val wakeLockObj = Object()
     private var workerThread: Thread? = null
 

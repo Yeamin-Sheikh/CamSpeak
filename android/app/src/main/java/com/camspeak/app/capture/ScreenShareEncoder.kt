@@ -63,6 +63,7 @@ class ScreenShareEncoder(
     private var activeCamInfo: CameraInfoItem? = null
     private var facecamEnabled: Boolean = true
     private var streamingActive: Boolean = false
+    private var rotationDeg: Int = 0
     private val videoPaused = AtomicBoolean(false)
     private val running = AtomicBoolean(false)
     private var latestSpsPps: ByteArray? = null
@@ -96,10 +97,29 @@ class ScreenShareEncoder(
     fun setStreamingActive(active: Boolean) {
         streamingActive = active
         if (active) {
-            latestSpsPps?.let { cfg ->
-                CamSpeakNative.nativePushVideoConfig(outWidth, outHeight, outFps, 0, cfg)
-            }
+            // Always push VideoConfig (even with empty SPS/PPS when KEY_PREPEND_HEADER_TO_SYNC_FRAMES
+            // embeds SPS/PPS in IDR frames) so PC immediately receives rotationDeg = 0.
+            CamSpeakNative.nativePushVideoConfig(
+                outWidth,
+                outHeight,
+                outFps,
+                rotationDeg,
+                latestSpsPps ?: ByteArray(0),
+            )
             requestKeyframe()
+        }
+    }
+
+    fun setRotation(deg: Int) {
+        rotationDeg = ((deg / 90) * 90).mod(360)
+        if (streamingActive) {
+            CamSpeakNative.nativePushVideoConfig(
+                outWidth,
+                outHeight,
+                outFps,
+                rotationDeg,
+                latestSpsPps ?: ByteArray(0),
+            )
         }
     }
 
@@ -177,6 +197,7 @@ class ScreenShareEncoder(
         stop()
         startThread()
         running.set(true)
+        rotationDeg = 0
         streamingActive = currentlyStreaming
         facecamEnabled = enableFacecam
         activeCamInfo = facecamInfo
@@ -214,6 +235,12 @@ class ScreenShareEncoder(
 
             if (enableFacecam && facecamInfo != null) {
                 bgHandler?.post { openFacecam(facecamInfo) }
+            }
+            // Push VideoConfig immediately so PC resets rotation from Camera's 90° to 0°
+            // without waiting for csd-0 (which Android 12+ omits when prepending SPS/PPS to IDR).
+            if (currentlyStreaming) {
+                CamSpeakNative.nativePushVideoConfig(outWidth, outHeight, outFps, rotationDeg, ByteArray(0))
+                requestKeyframe()
             }
         } catch (e: Exception) {
             stop()
@@ -421,7 +448,7 @@ class ScreenShareEncoder(
                             if (isConfig) {
                                 latestSpsPps = data
                                 if (streamingActive) {
-                                    CamSpeakNative.nativePushVideoConfig(outWidth, outHeight, outFps, 0, data)
+                                    CamSpeakNative.nativePushVideoConfig(outWidth, outHeight, outFps, rotationDeg, data)
                                 }
                             } else if (streamingActive && !videoPaused.get()) {
                                 CamSpeakNative.nativePushVideoFrame(data, info.presentationTimeUs, isKey)
@@ -458,8 +485,10 @@ class ScreenShareEncoder(
                         val combined = b0 + b1
                         latestSpsPps = combined
                         if (streamingActive) {
-                            CamSpeakNative.nativePushVideoConfig(outWidth, outHeight, outFps, 0, combined)
+                            CamSpeakNative.nativePushVideoConfig(outWidth, outHeight, outFps, rotationDeg, combined)
                         }
+                    } else if (streamingActive) {
+                        CamSpeakNative.nativePushVideoConfig(outWidth, outHeight, outFps, rotationDeg, ByteArray(0))
                     }
                 }
             },
