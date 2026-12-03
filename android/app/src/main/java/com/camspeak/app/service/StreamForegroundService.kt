@@ -1,5 +1,6 @@
 package com.camspeak.app.service
 
+import android.app.Activity
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -7,6 +8,8 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -17,24 +20,34 @@ import com.camspeak.app.R
 import com.camspeak.app.nativebridge.CamSpeakNative
 
 /**
- * Foreground Service declaring `camera|microphone` FGS types so Android 12-15 never throttles
- * or kills the encrypted webcam/mic stream when the screen dims or the user switches apps.
+ * Foreground Service declaring `camera|microphone|mediaProjection` FGS types so Android 12-16
+ * never throttles or kills live webcam, microphone, or screen-share streams in the background.
+ *
+ * Strictly obeys Android 14+ MediaProjection FGS ordering: calls `startForeground(...,
+ * FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)` immediately BEFORE calling `getMediaProjection()`.
  */
 class StreamForegroundService : Service() {
     companion object {
         const val CHANNEL_ID = "camspeak_live_stream"
         const val NOTIF_ID = 4782
         const val ACTION_STOP = "com.camspeak.app.ACTION_STOP"
+        const val ACTION_START_PROJECTION = "com.camspeak.app.ACTION_START_PROJECTION"
+        const val ACTION_STOP_PROJECTION = "com.camspeak.app.ACTION_STOP_PROJECTION"
         const val EXTRA_STATUS = "status_text"
+        const val EXTRA_RESULT_CODE = "mp_result_code"
+        const val EXTRA_RESULT_DATA = "mp_result_data"
         @Volatile
         var isRunning: Boolean = false
         @Volatile
         var stoppedFromNotificationSeq: Long = 0L
         @Volatile
         var onStoppedFromNotification: (() -> Unit)? = null
+        @Volatile
+        var onProjectionReady: ((MediaProjection?) -> Unit)? = null
     }
 
     private var wakeLock: PowerManager.WakeLock? = null
+    private var projectionFgsActive: Boolean = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -43,15 +56,13 @@ class StreamForegroundService : Service() {
         isRunning = true
         // Promote immediately in onCreate so Android 12+ never raises
         // ForegroundServiceDidNotStartInTimeException even if stopService arrives rapidly.
-        promoteToForeground("Encrypted camera and microphone stream active")
+        promoteToForeground("Encrypted camera and microphone stream active", includeMediaProjection = false)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val statusText = intent?.getStringExtra(EXTRA_STATUS)
-            ?: "Encrypted camera and microphone stream active"
-        promoteToForeground(statusText)
-
         if (intent?.action == ACTION_STOP) {
+            promoteToForeground("Stopping stream...", includeMediaProjection = false)
+            projectionFgsActive = false
             CamSpeakNative.nativeDisconnect("Stopped from notification")
             stoppedFromNotificationSeq += 1L
             Handler(Looper.getMainLooper()).post {
@@ -62,6 +73,53 @@ class StreamForegroundService : Service() {
             return START_NOT_STICKY
         }
 
+        if (intent?.action == ACTION_START_PROJECTION) {
+            val statusText = intent.getStringExtra(EXTRA_STATUS)
+                ?: "Sharing Android screen and microphone"
+            val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
+            @Suppress("DEPRECATION")
+            val resultData: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                intent.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
+            } else {
+                intent.getParcelableExtra(EXTRA_RESULT_DATA)
+            }
+
+            projectionFgsActive = true
+            promoteToForeground(statusText, includeMediaProjection = true)
+            acquireWakeLockIfNeeded()
+
+            val projection = if (resultCode == Activity.RESULT_OK && resultData != null) {
+                try {
+                    val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                    mpm.getMediaProjection(resultCode, resultData)
+                } catch (_: Exception) {
+                    null
+                }
+            } else {
+                null
+            }
+            Handler(Looper.getMainLooper()).post {
+                onProjectionReady?.invoke(projection)
+            }
+            return START_STICKY
+        }
+
+        if (intent?.action == ACTION_STOP_PROJECTION) {
+            projectionFgsActive = false
+            val statusText = intent.getStringExtra(EXTRA_STATUS)
+                ?: "Encrypted camera and microphone stream active"
+            promoteToForeground(statusText, includeMediaProjection = false)
+            return START_STICKY
+        }
+
+        val statusText = intent?.getStringExtra(EXTRA_STATUS)
+            ?: "Encrypted camera and microphone stream active"
+        promoteToForeground(statusText, includeMediaProjection = projectionFgsActive)
+        acquireWakeLockIfNeeded()
+        return START_STICKY
+    }
+
+    private fun acquireWakeLockIfNeeded() {
         if (wakeLock == null) {
             val pm = getSystemService(POWER_SERVICE) as PowerManager
             wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "CamSpeak::StreamLock").apply {
@@ -69,16 +127,21 @@ class StreamForegroundService : Service() {
                 acquire(12 * 60 * 60 * 1000L)
             }
         }
-        return START_STICKY
     }
 
-    private fun promoteToForeground(statusText: String) {
+    private fun promoteToForeground(statusText: String, includeMediaProjection: Boolean) {
         ensureChannel()
         val notif = buildNotification(statusText)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA or
+                var mask = ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA or
                     ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                if (includeMediaProjection) {
+                    mask = mask or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                }
+                mask
+            } else if (includeMediaProjection) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
             } else {
                 0
             }

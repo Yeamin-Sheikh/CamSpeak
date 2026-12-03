@@ -68,15 +68,41 @@ class CameraEncoder(
 
     fun setPreviewTexture(st: SurfaceTexture?) {
         previewTexture = st
-        if (st != null && running.get()) {
-            restartSession()
+        if (st != null && running.get() && (!videoPaused.get() || qrScanEnabled)) {
+            bgHandler?.post {
+                if (!running.get() || (videoPaused.get() && !qrScanEnabled)) return@post
+                if (cameraDevice != null) {
+                    restartSession()
+                } else {
+                    openCamera()
+                }
+            }
         }
     }
 
+    /**
+     * Physically powers down Camera2 + MediaCodec when paused so the Android green camera
+     * privacy dot turns off, battery is saved, and other apps can use the camera freely.
+     * Re-opens Camera2 seamlessly when unpaused (or while QR scanning is active).
+     */
     fun setVideoPaused(paused: Boolean) {
-        videoPaused.set(paused)
-        if (!paused) {
-            requestKeyframe()
+        val prev = videoPaused.getAndSet(paused)
+        if (!running.get()) return
+        if (paused == prev) {
+            if (!paused && cameraDevice != null) requestKeyframe()
+            return
+        }
+        bgHandler?.post {
+            if (!running.get()) return@post
+            if (paused && !qrScanEnabled) {
+                stopInternal()
+            } else if (!paused) {
+                if (cameraDevice == null) {
+                    openCamera()
+                } else {
+                    requestKeyframe()
+                }
+            }
         }
     }
 
@@ -94,8 +120,21 @@ class CameraEncoder(
     fun setQrScanEnabled(enabled: Boolean) {
         if (qrScanEnabled == enabled) return
         qrScanEnabled = enabled
-        if (running.get()) {
-            restartSession()
+        if (!running.get()) return
+        bgHandler?.post {
+            if (!running.get()) return@post
+            if (enabled) {
+                if (cameraDevice == null) {
+                    openCamera()
+                } else {
+                    restartSession()
+                }
+            } else if (videoPaused.get()) {
+                // Camera was only woken temporarily for QR scanning; power hardware back down.
+                stopInternal()
+            } else if (cameraDevice != null) {
+                restartSession()
+            }
         }
     }
 
@@ -161,7 +200,10 @@ class CameraEncoder(
         stopInternal()
         startThread()
         running.set(true)
-        openCamera()
+        // Do not power up Camera2 hardware if the user has Cam: Off (unless QR scanning is active).
+        if (!videoPaused.get() || qrScanEnabled) {
+            openCamera()
+        }
     }
 
     fun stop() {
@@ -237,7 +279,7 @@ class CameraEncoder(
                 cameraId,
                 object : CameraDevice.StateCallback() {
                     override fun onOpened(camera: CameraDevice) {
-                        if (!running.get()) {
+                        if (!running.get() || (videoPaused.get() && !qrScanEnabled)) {
                             camera.close()
                             return
                         }

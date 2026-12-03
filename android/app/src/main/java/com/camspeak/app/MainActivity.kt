@@ -1,15 +1,21 @@
 package com.camspeak.app
 
 import android.Manifest
+import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Matrix
+import android.graphics.RectF
 import android.graphics.SurfaceTexture
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.view.OrientationEventListener
+import android.view.Surface
 import android.view.TextureView
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
@@ -38,6 +44,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
@@ -49,6 +56,8 @@ import com.camspeak.app.capture.AudioCapturer
 import com.camspeak.app.capture.CameraEncoder
 import com.camspeak.app.capture.CameraInfoItem
 import com.camspeak.app.capture.CapabilityProbe
+import com.camspeak.app.capture.PipCorner
+import com.camspeak.app.capture.ScreenShareEncoder
 import com.camspeak.app.nativebridge.CamSpeakNative
 import com.camspeak.app.service.StreamForegroundService
 import com.camspeak.app.theme.CamSpeakPalette
@@ -117,11 +126,69 @@ class MainActivity : ComponentActivity() {
     private var checkingUpdates by mutableStateOf(false)
     private var installingUpdate by mutableStateOf(false)
 
+    // Screen share + optional corner facecam PiP state
+    private var streamSource by mutableStateOf("camera") // "camera", "screen", "screen_pip"
+    private var pipCorner by mutableStateOf(PipCorner.BOTTOM_RIGHT)
+    private var facecamFacing by mutableStateOf("front") // "front" or "back"
+    private var pendingScreenSource: String = "screen_pip"
+    private var expandPortraitPreview by mutableStateOf(false)
+
     private var cameraEncoder: CameraEncoder? = null
+    private var screenShareEncoder: ScreenShareEncoder? = null
     private var audioCapturer: AudioCapturer? = null
     private var orientationListener: OrientationEventListener? = null
     private var pendingAutoConnect: Boolean = false
     private var lastHandledNotifStopSeq: Long = 0L
+
+    private val screenCaptureLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK && result.data != null) {
+            val targetSource = pendingScreenSource
+            // Release Camera2 first so ScreenShareEncoder can acquire front/back facecam cleanly.
+            cameraEncoder?.stop()
+            StreamForegroundService.onProjectionReady = { projection ->
+                StreamForegroundService.onProjectionReady = null
+                if (projection != null) {
+                    startScreenSharePipeline(projection, withFacecam = (targetSource == "screen_pip"))
+                } else {
+                    diagnostic = DiagnosticBanner(
+                        code = "CS-CAM-402",
+                        title = "Screen capture unavailable",
+                        reason = "Android could not create a MediaProjection session.",
+                        suggestion = "Tap Screen again and allow screen sharing.",
+                    )
+                    resumeCameraAfterScreenShare()
+                }
+            }
+            val projIntent = Intent(this, StreamForegroundService::class.java).apply {
+                action = StreamForegroundService.ACTION_START_PROJECTION
+                putExtra(
+                    StreamForegroundService.EXTRA_STATUS,
+                    if (targetSource == "screen_pip") "Sharing Android screen with corner facecam"
+                    else "Sharing Android screen",
+                )
+                putExtra(StreamForegroundService.EXTRA_RESULT_CODE, result.resultCode)
+                putExtra(StreamForegroundService.EXTRA_RESULT_DATA, result.data)
+            }
+            try {
+                if (StreamForegroundService.isRunning) {
+                    startService(projIntent)
+                } else {
+                    ContextCompat.startForegroundService(this, projIntent)
+                }
+            } catch (e: Exception) {
+                StreamForegroundService.onProjectionReady = null
+                diagnostic = DiagnosticBanner(
+                    code = "CS-CAM-402",
+                    title = "Screen share blocked",
+                    reason = e.message ?: "Foreground service start failed.",
+                    suggestion = "Keep CamSpeak in the foreground when starting screen share.",
+                )
+                resumeCameraAfterScreenShare()
+            }
+        }
+    }
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -166,6 +233,8 @@ class MainActivity : ComponentActivity() {
         activeHeight = prefs.getInt("video_height", 720)
         activeFps = prefs.getInt("video_fps", 30)
         activeBitrateKbps = if (activeWidth >= 1920) 6500 else 4500
+        pipCorner = PipCorner.fromKey(prefs.getString("pip_corner", PipCorner.BOTTOM_RIGHT.key))
+        facecamFacing = prefs.getString("facecam_facing", "front") ?: "front"
 
         // Clean up any older downloaded update APKs left from prior in-app upgrades.
         UpdateManager.cleanupOldUpdates(this)
@@ -208,8 +277,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         StreamForegroundService.onStoppedFromNotification = null
+        StreamForegroundService.onProjectionReady = null
         orientationListener?.disable()
         stopStreamConnection("App closed", manual = false)
+        screenShareEncoder?.stop()
         cameraEncoder?.stop()
         audioCapturer?.stop()
         super.onDestroy()
@@ -276,9 +347,11 @@ class MainActivity : ComponentActivity() {
 
         val changed = computed != rotationDeg
         rotationDeg = computed
-        cameraEncoder?.setRotation(rotationDeg)
-        if (changed && pushCaps && connectionState == "streaming") {
-            CamSpeakNative.nativeSendCapabilities(currentCapsJson())
+        if (streamSource == "camera") {
+            cameraEncoder?.setRotation(rotationDeg)
+            if (changed && pushCaps && connectionState == "streaming") {
+                CamSpeakNative.nativeSendCapabilities(currentCapsJson())
+            }
         }
     }
 
@@ -322,6 +395,8 @@ class MainActivity : ComponentActivity() {
             .putInt("video_width", activeWidth)
             .putInt("video_height", activeHeight)
             .putInt("video_fps", activeFps)
+            .putString("pip_corner", pipCorner.key)
+            .putString("facecam_facing", facecamFacing)
             .apply()
     }
 
@@ -410,18 +485,127 @@ class MainActivity : ComponentActivity() {
         )
     }
 
+    private fun preferredFacecamInfo(): CameraInfoItem? {
+        return cameras.firstOrNull { it.facing == facecamFacing }
+            ?: cameras.firstOrNull { it.facing == "front" }
+            ?: cameras.firstOrNull()
+    }
+
+    /**
+     * Switches to Android Screen Share or Screen + Corner Facecam.
+     * If screen share is already active, toggles the facecam overlay live without re-prompting
+     * Android's MediaProjection consent dialog.
+     */
+    private fun requestScreenShare(withFacecam: Boolean) {
+        if (!hasPermissions) {
+            checkOrRequestPermissions()
+            return
+        }
+        val targetSource = if (withFacecam) "screen_pip" else "screen"
+        if (streamSource != "camera" && screenShareEncoder?.isRunning() == true) {
+            streamSource = targetSource
+            screenShareEncoder?.setFacecamEnabled(withFacecam, preferredFacecamInfo())
+            return
+        }
+        pendingScreenSource = targetSource
+        val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        screenCaptureLauncher.launch(mpm.createScreenCaptureIntent())
+    }
+
+    private fun startScreenSharePipeline(projection: MediaProjection, withFacecam: Boolean) {
+        screenShareEncoder?.stop()
+        val enc = ScreenShareEncoder(
+            context = this,
+            onProjectionStopped = {
+                runOnUiThread {
+                    if (streamSource != "camera") {
+                        resumeCameraAfterScreenShare()
+                    }
+                }
+            },
+            onError = { code, title, reason, suggestion ->
+                runOnUiThread {
+                    diagnostic = DiagnosticBanner(code, title, reason, suggestion)
+                }
+            },
+        )
+        screenShareEncoder = enc
+        streamSource = if (withFacecam) "screen_pip" else "screen"
+        qrScanning = false
+        videoPaused = false
+        diagnostic = null
+        enc.setVideoPaused(false)
+        enc.start(
+            projection = projection,
+            enableFacecam = withFacecam,
+            facecamInfo = preferredFacecamInfo(),
+            corner = pipCorner,
+            currentlyStreaming = (connectionState == "streaming"),
+        )
+        if (connectionState == "streaming") {
+            CamSpeakNative.nativeSendCapabilities(currentCapsJson())
+        }
+    }
+
+    /**
+     * Tears down MediaProjection + VirtualDisplay cleanly and restores live Camera2 capture
+     * without dropping the active PC stream.
+     */
+    private fun resumeCameraAfterScreenShare(restartCamera: Boolean = true) {
+        screenShareEncoder?.stop()
+        screenShareEncoder = null
+        streamSource = "camera"
+        if (StreamForegroundService.isRunning && connectionState == "streaming") {
+            try {
+                startService(
+                    Intent(this, StreamForegroundService::class.java)
+                        .setAction(StreamForegroundService.ACTION_STOP_PROJECTION)
+                )
+            } catch (_: Exception) {
+            }
+        } else if (StreamForegroundService.isRunning && connectionState == "disconnected") {
+            stopService(Intent(this, StreamForegroundService::class.java))
+        }
+        if (restartCamera && hasPermissions) {
+            recomputeEffectiveRotation(pushCaps = false)
+            startCameraPipeline()
+            cameraEncoder?.setVideoPaused(videoPaused)
+            cameraEncoder?.setStreamingActive(connectionState == "streaming")
+        }
+        if (connectionState == "streaming") {
+            CamSpeakNative.nativeSendCapabilities(currentCapsJson())
+        }
+    }
+
+    private fun cyclePipCorner() {
+        pipCorner = pipCorner.next()
+        savePrefs()
+        screenShareEncoder?.setPipCorner(pipCorner)
+    }
+
+    private fun toggleFacecamLens() {
+        facecamFacing = if (facecamFacing == "front") "back" else "front"
+        savePrefs()
+        preferredFacecamInfo()?.let { info ->
+            screenShareEncoder?.switchFacecamLens(info)
+        }
+    }
+
     private fun currentCapsJson(): String {
+        val isScreen = streamSource != "camera"
         return CapabilityProbe.buildCapabilitiesJson(
             cameras = cameras,
             activeCameraId = activeCameraId,
-            width = activeWidth,
-            height = activeHeight,
-            fps = activeFps,
-            bitrateKbps = activeBitrateKbps,
-            rotationDeg = rotationDeg,
-            orientationMode = orientationMode,
-            mirrorVideo = mirrorVideo,
-            torchOn = torchOn,
+            width = if (isScreen) 1280 else activeWidth,
+            height = if (isScreen) 720 else activeHeight,
+            fps = if (isScreen) 30 else activeFps,
+            bitrateKbps = if (isScreen) 5500 else activeBitrateKbps,
+            // Screen share is already upright landscape on GPU canvas and must never be mirrored
+            // on Windows so shared text remains crisp and readable.
+            rotationDeg = if (isScreen) 0 else rotationDeg,
+            orientationMode = if (isScreen) "landscape" else orientationMode,
+            mirrorVideo = if (isScreen) false else mirrorVideo,
+            torchOn = if (isScreen) false else torchOn,
             videoPaused = videoPaused,
             audioMuted = audioMuted,
         )
@@ -496,24 +680,38 @@ class MainActivity : ComponentActivity() {
         }
         CamSpeakNative.nativeDisconnect(reason)
         cameraEncoder?.setStreamingActive(false)
+        screenShareEncoder?.setStreamingActive(false)
         connectionState = "disconnected"
         connectedHostName = ""
         activeTransport = ""
         rttMs = 0
         bitrateKbps = 0
+        if (manual && streamSource != "camera") {
+            // Stop MediaProjection + VirtualDisplay when user explicitly disconnects or hits notification Stop.
+            screenShareEncoder?.stop()
+            screenShareEncoder = null
+            streamSource = "camera"
+            if (hasPermissions) {
+                recomputeEffectiveRotation(pushCaps = false)
+                startCameraPipeline()
+                cameraEncoder?.setVideoPaused(videoPaused)
+            }
+        }
         if (stopFgs && StreamForegroundService.isRunning) {
             stopService(Intent(this, StreamForegroundService::class.java))
         }
     }
 
     /**
-     * Cleanly terminates any active session, restarts Camera2+MediaCodec and AudioRecord,
+     * Cleanly terminates any active session, refreshes active video pipeline and AudioRecord,
      * and establishes a fresh X25519 encrypted stream so any hiccup clears in one tap.
      */
     private fun reconnectStream() {
         stopStreamConnection("Refreshing connection", manual = false, stopFgs = false)
         diagnostic = null
-        startCameraPipeline()
+        if (streamSource == "camera") {
+            startCameraPipeline()
+        }
         audioCapturer?.stop()
         audioCapturer?.start()
         startStreamConnection()
@@ -547,8 +745,14 @@ class MainActivity : ComponentActivity() {
                     connectedHostName = obj.optString("host_name", "")
                     activeTransport = obj.optString("transport", "")
                     val isLive = st == "streaming"
-                    cameraEncoder?.setStreamingActive(isLive)
-                    if (!isLive && st == "disconnected" && StreamForegroundService.isRunning) {
+                    if (streamSource != "camera") {
+                        cameraEncoder?.setStreamingActive(false)
+                        screenShareEncoder?.setStreamingActive(isLive)
+                    } else {
+                        screenShareEncoder?.setStreamingActive(false)
+                        cameraEncoder?.setStreamingActive(isLive)
+                    }
+                    if (!isLive && st == "disconnected" && StreamForegroundService.isRunning && streamSource == "camera") {
                         stopService(Intent(this, StreamForegroundService::class.java))
                     }
                 }
@@ -588,12 +792,19 @@ class MainActivity : ComponentActivity() {
                 val targetId = cmd.optString("camera_id")
                 val found = cameras.firstOrNull { it.id == targetId }
                 if (found != null) {
-                    activeCameraId = found.id
-                    torchOn = false
-                    recomputeEffectiveRotation(pushCaps = false)
-                    startCameraPipeline()
-                    cameraEncoder?.setStreamingActive(connectionState == "streaming")
-                    CamSpeakNative.nativeSendControlAck(true, "Switched camera", currentCapsJson())
+                    if (streamSource == "screen_pip") {
+                        facecamFacing = found.facing
+                        savePrefs()
+                        screenShareEncoder?.switchFacecamLens(found)
+                        CamSpeakNative.nativeSendControlAck(true, "Switched facecam", currentCapsJson())
+                    } else if (streamSource == "camera") {
+                        activeCameraId = found.id
+                        torchOn = false
+                        recomputeEffectiveRotation(pushCaps = false)
+                        startCameraPipeline()
+                        cameraEncoder?.setStreamingActive(connectionState == "streaming")
+                        CamSpeakNative.nativeSendControlAck(true, "Switched camera", currentCapsJson())
+                    }
                 }
             }
             "set_video_format" -> {
@@ -601,20 +812,26 @@ class MainActivity : ComponentActivity() {
                 activeHeight = cmd.optInt("height", activeHeight)
                 activeFps = cmd.optInt("fps", activeFps)
                 activeBitrateKbps = cmd.optInt("bitrate_kbps", activeBitrateKbps)
-                startCameraPipeline()
-                cameraEncoder?.setStreamingActive(connectionState == "streaming")
+                if (streamSource == "camera") {
+                    startCameraPipeline()
+                    cameraEncoder?.setStreamingActive(connectionState == "streaming")
+                }
                 CamSpeakNative.nativeSendControlAck(true, "Updated video format", currentCapsJson())
             }
             "set_orientation_mode" -> {
                 orientationMode = cmd.optString("mode", "auto")
                 savePrefs()
-                recomputeEffectiveRotation(pushCaps = false)
+                if (streamSource == "camera") {
+                    recomputeEffectiveRotation(pushCaps = false)
+                }
                 CamSpeakNative.nativeSendControlAck(true, "Updated orientation", currentCapsJson())
             }
             "set_rotation" -> {
                 orientationMode = "manual"
                 rotationDeg = cmd.optInt("degrees", 0)
-                cameraEncoder?.setRotation(rotationDeg)
+                if (streamSource == "camera") {
+                    cameraEncoder?.setRotation(rotationDeg)
+                }
                 savePrefs()
                 CamSpeakNative.nativeSendControlAck(true, "Updated rotation", currentCapsJson())
             }
@@ -625,18 +842,26 @@ class MainActivity : ComponentActivity() {
             }
             "set_torch" -> {
                 torchOn = cmd.optBoolean("enabled", false)
-                cameraEncoder?.setTorch(torchOn)
+                if (streamSource == "camera") {
+                    cameraEncoder?.setTorch(torchOn)
+                }
                 CamSpeakNative.nativeSendControlAck(true, "Updated torch", currentCapsJson())
             }
             "trigger_autofocus" -> {
-                cameraEncoder?.triggerAutofocus()
+                if (streamSource == "camera") {
+                    cameraEncoder?.triggerAutofocus()
+                }
                 CamSpeakNative.nativeSendControlAck(true, "Autofocus triggered", currentCapsJson())
             }
             "set_video_paused" -> {
                 videoPaused = cmd.optBoolean("paused", false)
-                cameraEncoder?.setVideoPaused(videoPaused)
+                if (streamSource != "camera") {
+                    screenShareEncoder?.setVideoPaused(videoPaused)
+                } else {
+                    cameraEncoder?.setVideoPaused(videoPaused)
+                }
                 savePrefs()
-                CamSpeakNative.nativeSendControlAck(true, "Updated camera state", currentCapsJson())
+                CamSpeakNative.nativeSendControlAck(true, "Updated video state", currentCapsJson())
             }
             "set_audio_muted" -> {
                 audioMuted = cmd.optBoolean("muted", false)
@@ -645,7 +870,11 @@ class MainActivity : ComponentActivity() {
                 CamSpeakNative.nativeSendControlAck(true, "Updated mic mute", currentCapsJson())
             }
             "request_keyframe" -> {
-                cameraEncoder?.requestKeyframe()
+                if (streamSource != "camera") {
+                    screenShareEncoder?.requestKeyframe()
+                } else {
+                    cameraEncoder?.requestKeyframe()
+                }
             }
             "query_capabilities" -> {
                 CamSpeakNative.nativeSendCapabilities(currentCapsJson())
@@ -713,6 +942,11 @@ class MainActivity : ComponentActivity() {
      * while preserving saved PIN and PC address so the user stays paired without re-scanning QR.
      */
     private fun resetSettingsToDefaults() {
+        if (streamSource != "camera") {
+            resumeCameraAfterScreenShare(restartCamera = false)
+        }
+        pipCorner = PipCorner.BOTTOM_RIGHT
+        facecamFacing = "front"
         orientationMode = "auto"
         mirrorVideo = true
         autoConnectEnabled = true
@@ -766,6 +1000,7 @@ class MainActivity : ComponentActivity() {
                 // snap the button back from Disconnect to Start stream immediately.
                 if (connectionState == "streaming" && !CamSpeakNative.nativeIsConnected()) {
                     cameraEncoder?.setStreamingActive(false)
+                    screenShareEncoder?.setStreamingActive(false)
                     connectionState = "disconnected"
                     connectedHostName = ""
                     activeTransport = ""
@@ -915,15 +1150,155 @@ class MainActivity : ComponentActivity() {
                 }
             },
         ) { innerPad ->
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(innerPad)
-                    .navigationBarsPadding()
-                    .verticalScroll(scroll)
-                    .padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
+            val configuration = LocalConfiguration.current
+            val isLandscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+
+            // Keep TextureView alive across Portrait <-> Landscape rotations with zero Camera2 blink.
+            val viewfinderPane = remember {
+                movableContentOf<Boolean> { landscape ->
+                    if (streamSource != "camera") {
+                        ScreenShareStatusCard(
+                            withFacecam = streamSource == "screen_pip",
+                            pipCorner = pipCorner,
+                            facecamFacing = facecamFacing,
+                            isStreaming = connectionState == "streaming",
+                            videoPaused = videoPaused,
+                            bitrateKbps = bitrateKbps,
+                            rttMs = rttMs,
+                            onToggleFacecam = {
+                                requestScreenShare(withFacecam = (streamSource != "screen_pip"))
+                            },
+                            onCycleCorner = { cyclePipCorner() },
+                            onFlipLens = { toggleFacecamLens() },
+                            onStopScreenShare = { resumeCameraAfterScreenShare() },
+                        )
+                    } else {
+                        val isPortraitOutput = (rotationDeg == 90 || rotationDeg == 270)
+                        val showFullPortrait = !landscape && expandPortraitPreview && isPortraitOutput
+                        val boxAspect = if (showFullPortrait) 9f / 16f else 16f / 9f
+                        // Force Compose recomposition of TextureView transform whenever orientation or format changes.
+                        val transformKey = Triple(sensorBucketDeg, landscape, expandPortraitPreview)
+
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .aspectRatio(boxAspect)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(Color(0xFF101418))
+                                .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(8.dp))
+                                .clickable { if (!videoPaused) cameraEncoder?.triggerAutofocus() },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            if (hasPermissions) {
+                                AndroidView(
+                                    modifier = Modifier.fillMaxSize(),
+                                    factory = { ctx ->
+                                        TextureView(ctx).apply {
+                                            val textureView = this
+                                            addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
+                                                if (v.width > 0 && v.height > 0) {
+                                                    updatePreviewTransform(textureView, v.width, v.height)
+                                                }
+                                            }
+                                            surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                                                override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
+                                                    cameraEncoder?.setPreviewTexture(st)
+                                                    updatePreviewTransform(textureView, w, h)
+                                                }
+                                                override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {
+                                                    updatePreviewTransform(textureView, w, h)
+                                                }
+                                                override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                                                    cameraEncoder?.setPreviewTexture(null)
+                                                    return true
+                                                }
+                                                override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
+                                            }
+                                        }
+                                    },
+                                    update = { tv ->
+                                        // Read transformKey so Compose invokes update on every physical rotation.
+                                        @Suppress("UNUSED_EXPRESSION")
+                                        transformKey
+                                        if (tv.width > 0 && tv.height > 0) {
+                                            updatePreviewTransform(tv, tv.width, tv.height)
+                                        }
+                                    },
+                                )
+                            }
+
+                            Row(
+                                modifier = Modifier
+                                    .align(Alignment.TopStart)
+                                    .padding(10.dp),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                val orientTag = when (orientationMode) {
+                                    "landscape" -> "16:9"
+                                    "portrait" -> "9:16"
+                                    "auto" -> "Auto ${rotationDeg}°"
+                                    else -> "${rotationDeg}°"
+                                }
+                                OverlayChip(
+                                    text = if (qrScanning) "Point at PC QR code" else "${activeWidth}x${activeHeight} · $orientTag"
+                                )
+                                if (connectionState == "streaming") {
+                                    OverlayChip(text = "$bitrateKbps kbps · ${rttMs}ms")
+                                }
+                            }
+
+                            // Compact / Full 9:16 toggle in portrait so all controls stay on one screen by default
+                            // while letting users inspect the complete 9:16 vertical framing in one tap.
+                            if (!landscape && isPortraitOutput && !videoPaused) {
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .padding(10.dp)
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(Color(0xCC101418))
+                                        .border(1.dp, Color(0x45FFFFFF), RoundedCornerShape(6.dp))
+                                        .clickable { expandPortraitPreview = !expandPortraitPreview }
+                                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                                ) {
+                                    Text(
+                                        text = if (expandPortraitPreview) "Compact" else "Full 9:16",
+                                        fontFamily = JetBrainsMono,
+                                        fontSize = 11.sp,
+                                        color = Color(0xFFEEF2F6),
+                                    )
+                                }
+                            }
+
+                            if (videoPaused) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .background(Color(0xFF101418)),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Text(
+                                        text = "Camera off · Hardware released",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = Color(0xFFFDE68A),
+                                    )
+                                }
+                            }
+
+                            if (qrScanning) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(148.dp)
+                                        .align(Alignment.Center)
+                                        .border(2.dp, CamSpeakPalette.AccentDark, RoundedCornerShape(8.dp)),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            @Composable
+            fun ControlsAndConnectionColumn() {
                 if (!hasPermissions) {
                     Surface(
                         color = colors.surface,
@@ -956,100 +1331,7 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                // Focal Live Viewfinder Card (full-width true 9:16 in vertical mode and 16:9 in horizontal mode
-                // with zero left/right pillarbox cropping, recomputing the TextureView matrix on every layout resize)
-                val isPortraitOutput = (rotationDeg == 90 || rotationDeg == 270)
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .aspectRatio(if (isPortraitOutput) 9f / 16f else 16f / 9f)
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(Color(0xFF101418))
-                        .border(1.dp, colors.outline, RoundedCornerShape(8.dp))
-                        .clickable { cameraEncoder?.triggerAutofocus() },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    if (hasPermissions) {
-                        AndroidView(
-                            modifier = Modifier.fillMaxSize(),
-                            factory = { ctx ->
-                                TextureView(ctx).apply {
-                                    val textureView = this
-                                    addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
-                                        if (v.width > 0 && v.height > 0) {
-                                            updatePreviewTransform(textureView, v.width, v.height)
-                                        }
-                                    }
-                                    surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-                                        override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
-                                            cameraEncoder?.setPreviewTexture(st)
-                                            updatePreviewTransform(textureView, w, h)
-                                        }
-                                        override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {
-                                            updatePreviewTransform(textureView, w, h)
-                                        }
-                                        override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
-                                            cameraEncoder?.setPreviewTexture(null)
-                                            return true
-                                        }
-                                        override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
-                                    }
-                                }
-                            },
-                            update = { tv ->
-                                if (tv.width > 0 && tv.height > 0) {
-                                    updatePreviewTransform(tv, tv.width, tv.height)
-                                }
-                            },
-                        )
-                    }
-
-                    Row(
-                        modifier = Modifier
-                            .align(Alignment.TopStart)
-                            .padding(10.dp),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        val orientTag = when (orientationMode) {
-                            "landscape" -> "16:9"
-                            "portrait" -> "9:16"
-                            "auto" -> "Auto ${rotationDeg}°"
-                            else -> "${rotationDeg}°"
-                        }
-                        OverlayChip(
-                            text = if (qrScanning) "Point at PC QR code" else "${activeWidth}x${activeHeight} · $orientTag"
-                        )
-                        if (connectionState == "streaming") {
-                            OverlayChip(text = "$bitrateKbps kbps · ${rttMs}ms")
-                        }
-                    }
-
-                    if (videoPaused) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .background(Color(0xCC101418)),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text(
-                                text = "Camera off · Privacy screen active",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = Color(0xFFFDE68A),
-                            )
-                        }
-                    }
-
-                    if (qrScanning) {
-                        Box(
-                            modifier = Modifier
-                                .size(148.dp)
-                                .align(Alignment.Center)
-                                .border(2.dp, CamSpeakPalette.AccentDark, RoundedCornerShape(8.dp)),
-                        )
-                    }
-                }
-
-                // Audio VU meter + Minimal Primary Strip + Three-Dot Overflow Menu
+                // Audio VU meter + Source Switcher + Minimal Primary Strip + Three-Dot Overflow Menu
                 Surface(
                     color = colors.surface,
                     shape = RoundedCornerShape(8.dp),
@@ -1079,24 +1361,76 @@ class MainActivity : ComponentActivity() {
                             )
                         }
 
+                        // Compact single-row video source selector: Camera, Screen, or Screen + Facecam PiP
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = "Source",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colors.onSurfaceVariant,
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                ModeTab(
+                                    label = "Camera",
+                                    selected = streamSource == "camera",
+                                    onClick = {
+                                        if (streamSource != "camera") {
+                                            resumeCameraAfterScreenShare()
+                                        }
+                                    },
+                                )
+                                ModeTab(
+                                    label = "Screen",
+                                    selected = streamSource == "screen",
+                                    onClick = { requestScreenShare(withFacecam = false) },
+                                )
+                                ModeTab(
+                                    label = "Screen + Face",
+                                    selected = streamSource == "screen_pip",
+                                    onClick = { requestScreenShare(withFacecam = true) },
+                                )
+                            }
+                        }
+
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             CompactControlButton(
-                                label = "Switch cam",
+                                label = when (streamSource) {
+                                    "screen_pip" -> "Flip face"
+                                    "screen" -> "Add face"
+                                    else -> "Switch cam"
+                                },
                                 active = false,
                                 modifier = Modifier.weight(1f),
-                                onClick = { switchFrontBackCamera() },
+                                onClick = {
+                                    when (streamSource) {
+                                        "screen_pip" -> toggleFacecamLens()
+                                        "screen" -> requestScreenShare(withFacecam = true)
+                                        else -> switchFrontBackCamera()
+                                    }
+                                },
                             )
                             CompactControlButton(
-                                label = if (videoPaused) "Cam: Off" else "Cam: On",
+                                label = if (streamSource != "camera") {
+                                    if (videoPaused) "Share: Off" else "Share: On"
+                                } else {
+                                    if (videoPaused) "Cam: Off" else "Cam: On"
+                                },
                                 active = videoPaused,
                                 modifier = Modifier.weight(1f),
                                 onClick = {
                                     videoPaused = !videoPaused
-                                    cameraEncoder?.setVideoPaused(videoPaused)
+                                    if (streamSource != "camera") {
+                                        screenShareEncoder?.setVideoPaused(videoPaused)
+                                    } else {
+                                        cameraEncoder?.setVideoPaused(videoPaused)
+                                    }
                                     savePrefs()
                                     if (connectionState == "streaming") {
                                         CamSpeakNative.nativeSendCapabilities(currentCapsJson())
@@ -1407,6 +1741,9 @@ class MainActivity : ComponentActivity() {
                             ) {
                                 OutlinedButton(
                                     onClick = {
+                                        if (streamSource != "camera") {
+                                            resumeCameraAfterScreenShare()
+                                        }
                                         qrScanning = !qrScanning
                                         cameraEncoder?.setQrScanEnabled(qrScanning)
                                     },
@@ -1610,27 +1947,281 @@ class MainActivity : ComponentActivity() {
                     }
                 }
             }
+
+            if (isLandscape) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(innerPad)
+                        .navigationBarsPadding()
+                        .displayCutoutPadding()
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.Top,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .weight(1.12f)
+                            .fillMaxHeight(),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        viewfinderPane(true)
+                    }
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                            .verticalScroll(scroll),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        ControlsAndConnectionColumn()
+                    }
+                }
+            } else {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(innerPad)
+                        .navigationBarsPadding()
+                        .verticalScroll(scroll)
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    viewfinderPane(false)
+                    ControlsAndConnectionColumn()
+                }
+            }
         }
     }
 
+    /**
+     * Applies exact multi-rotation Camera2 TextureView transform across ROTATION_0, ROTATION_90,
+     * ROTATION_180, and ROTATION_270 so horizontal holds show full uncropped 16:9 video upright
+     * without sideways cropping or 3x zoom, and portrait holds fill full width with zero side bars.
+     */
     private fun updatePreviewTransform(view: TextureView, viewW: Int, viewH: Int) {
         if (viewW == 0 || viewH == 0 || activeWidth == 0 || activeHeight == 0) return
-        val matrix = Matrix()
-        val cx = viewW / 2f
-        val cy = viewH / 2f
-        val viewAspect = viewW.toFloat() / viewH.toFloat()
-        val camAspect = activeHeight.toFloat() / activeWidth.toFloat()
-        val scaleX: Float
-        val scaleY: Float
-        if (viewAspect > camAspect) {
-            scaleX = 1f
-            scaleY = viewAspect / camAspect
+        val displayRot = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            display?.rotation ?: Surface.ROTATION_0
         } else {
-            scaleX = camAspect / viewAspect
-            scaleY = 1f
+            @Suppress("DEPRECATION")
+            windowManager.defaultDisplay.rotation
         }
-        matrix.setScale(scaleX, scaleY, cx, cy)
+        val matrix = Matrix()
+        val viewRect = RectF(0f, 0f, viewW.toFloat(), viewH.toFloat())
+        val cx = viewRect.centerX()
+        val cy = viewRect.centerY()
+
+        if (displayRot == Surface.ROTATION_90 || displayRot == Surface.ROTATION_270) {
+            val bufferRect = RectF(0f, 0f, activeHeight.toFloat(), activeWidth.toFloat())
+            bufferRect.offset(cx - bufferRect.centerX(), cy - bufferRect.centerY())
+            matrix.setRectToRect(viewRect, bufferRect, Matrix.ScaleToFit.FILL)
+            val scale = maxOf(
+                viewH.toFloat() / activeHeight.toFloat(),
+                viewW.toFloat() / activeWidth.toFloat(),
+            )
+            matrix.postScale(scale, scale, cx, cy)
+            matrix.postRotate((90 * (displayRot - 2)).toFloat(), cx, cy)
+        } else {
+            val viewAspect = viewW.toFloat() / viewH.toFloat()
+            val camAspect = activeHeight.toFloat() / activeWidth.toFloat()
+            val scaleX: Float
+            val scaleY: Float
+            if (viewAspect > camAspect) {
+                scaleX = 1f
+                scaleY = viewAspect / camAspect
+            } else {
+                scaleX = camAspect / viewAspect
+                scaleY = 1f
+            }
+            matrix.setScale(scaleX, scaleY, cx, cy)
+            if (displayRot == Surface.ROTATION_180) {
+                matrix.postRotate(180f, cx, cy)
+            }
+        }
         view.setTransform(matrix)
+    }
+}
+
+@Composable
+private fun ScreenShareStatusCard(
+    withFacecam: Boolean,
+    pipCorner: PipCorner,
+    facecamFacing: String,
+    isStreaming: Boolean,
+    videoPaused: Boolean,
+    bitrateKbps: Int,
+    rttMs: Int,
+    onToggleFacecam: () -> Unit,
+    onCycleCorner: () -> Unit,
+    onFlipLens: () -> Unit,
+    onStopScreenShare: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    Surface(
+        color = colors.surface,
+        shape = RoundedCornerShape(8.dp),
+        border = BorderStroke(1.dp, if (isStreaming) colors.primary else colors.outline),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .clip(CircleShape)
+                            .background(if (videoPaused) CamSpeakPalette.WarnDark else colors.primary),
+                    )
+                    Text(
+                        text = if (withFacecam) "Screen + Facecam" else "Screen share",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = colors.onSurface,
+                    )
+                }
+                OverlayChip(
+                    text = if (isStreaming) "1280x720 · $bitrateKbps kbps · ${rttMs}ms" else "1280x720 · Ready",
+                )
+            }
+
+            // Visual layout preview showing the 16:9 Windows canvas, aspect-fitted phone screen,
+            // and the live emerald corner facecam tile position.
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Canvas(
+                    modifier = Modifier
+                        .width(124.dp)
+                        .height(70.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(Color(0xFF0A0D10))
+                        .border(1.dp, Color(0xFF26313B), RoundedCornerShape(6.dp)),
+                ) {
+                    val w = size.width
+                    val h = size.height
+                    // Centered portrait phone preview strip inside 16:9 canvas
+                    val phoneW = h * 0.56f
+                    val phoneH = h * 0.86f
+                    val phoneX = (w - phoneW) / 2f
+                    val phoneY = (h - phoneH) / 2f
+                    drawRoundRect(
+                        color = Color(0xFF1A222B),
+                        topLeft = Offset(phoneX, phoneY),
+                        size = Size(phoneW, phoneH),
+                        cornerRadius = CornerRadius(4.dp.toPx(), 4.dp.toPx()),
+                    )
+                    drawRoundRect(
+                        color = Color(0xFF33414E),
+                        topLeft = Offset(phoneX, phoneY),
+                        size = Size(phoneW, phoneH),
+                        cornerRadius = CornerRadius(4.dp.toPx(), 4.dp.toPx()),
+                        style = Stroke(width = 1.dp.toPx()),
+                    )
+
+                    if (withFacecam) {
+                        val pipH = h * 0.42f
+                        val pipW = pipH * 0.78f
+                        val padX = w * 0.05f
+                        val padY = h * 0.08f
+                        val px = when (pipCorner) {
+                            PipCorner.BOTTOM_LEFT, PipCorner.TOP_LEFT -> padX
+                            PipCorner.BOTTOM_RIGHT, PipCorner.TOP_RIGHT -> w - padX - pipW
+                        }
+                        val py = when (pipCorner) {
+                            PipCorner.TOP_LEFT, PipCorner.TOP_RIGHT -> padY
+                            PipCorner.BOTTOM_LEFT, PipCorner.BOTTOM_RIGHT -> h - padY - pipH
+                        }
+                        drawRoundRect(
+                            color = Color(0xFF14352B),
+                            topLeft = Offset(px, py),
+                            size = Size(pipW, pipH),
+                            cornerRadius = CornerRadius(4.dp.toPx(), 4.dp.toPx()),
+                        )
+                        drawRoundRect(
+                            color = Color(0xFF10B981),
+                            topLeft = Offset(px, py),
+                            size = Size(pipW, pipH),
+                            cornerRadius = CornerRadius(4.dp.toPx(), 4.dp.toPx()),
+                            style = Stroke(width = 1.4.dp.toPx()),
+                        )
+                        drawCircle(
+                            color = Color(0xFF34D399),
+                            radius = pipW * 0.22f,
+                            center = Offset(px + pipW * 0.5f, py + pipH * 0.44f),
+                        )
+                    }
+                }
+
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Text(
+                        text = if (videoPaused) {
+                            "Screen share paused on Windows."
+                        } else if (withFacecam) {
+                            "Minimize CamSpeak to show any app. Your ${facecamFacing} camera stays in the ${pipCorner.label.lowercase()} corner."
+                        } else {
+                            "Minimize CamSpeak to share any app cleanly on Windows without mirroring."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (videoPaused) CamSpeakPalette.WarnDark else colors.onSurfaceVariant,
+                    )
+                }
+            }
+
+            // Compact one-tap PiP controls row
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                CompactControlButton(
+                    label = if (withFacecam) "Face: On" else "Face: Off",
+                    active = withFacecam,
+                    modifier = Modifier.weight(1f),
+                    onClick = onToggleFacecam,
+                )
+                if (withFacecam) {
+                    val shortCorner = when (pipCorner) {
+                        PipCorner.BOTTOM_RIGHT -> "Corner: BR"
+                        PipCorner.TOP_RIGHT -> "Corner: TR"
+                        PipCorner.BOTTOM_LEFT -> "Corner: BL"
+                        PipCorner.TOP_LEFT -> "Corner: TL"
+                    }
+                    CompactControlButton(
+                        label = shortCorner,
+                        active = false,
+                        modifier = Modifier.weight(1f),
+                        onClick = onCycleCorner,
+                    )
+                    CompactControlButton(
+                        label = if (facecamFacing == "front") "Front" else "Back",
+                        active = false,
+                        modifier = Modifier.weight(0.78f),
+                        onClick = onFlipLens,
+                    )
+                } else {
+                    CompactControlButton(
+                        label = "Back to camera",
+                        active = false,
+                        modifier = Modifier.weight(1.4f),
+                        onClick = onStopScreenShare,
+                    )
+                }
+            }
+        }
     }
 }
 

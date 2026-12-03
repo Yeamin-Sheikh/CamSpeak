@@ -18,8 +18,8 @@ Send the two links below to anyone running Windows 11 and Android. No extra driv
 
 | Platform | Package | Details | Download |
 | :--- | :--- | :--- | :--- |
-| Windows 11 x64 | `CamSpeak-Setup-1.0.6.exe` | Installs CamSpeak, stops any background instance cleanly before replacing files, registers the pure-Rust virtual camera, installs WHQL-signed VB-CABLE virtual mic, sets Private firewall rules, enables Start in System Tray by default, auto-cleans old update installers, and suspends WebView2 when hidden for ~9 MB idle RAM. | [Download Windows Installer](https://camspeak.sheikhtech.workers.dev/download/windows) |
-| Android 8.0+ | `CamSpeak-Android-1.0.6.apk` | Universal signed APK supporting `arm64-v8a`, `armeabi-v7a`, and `x86_64` Android phones with full-width 9:16 vertical and 16:9 horizontal preview, synced notification stop control, and automatic old APK cleanup. | [Download Android APK](https://camspeak.sheikhtech.workers.dev/download/android) |
+| Windows 11 x64 | `CamSpeak-Setup-1.1.0.exe` | Installs CamSpeak, stops any background instance cleanly before replacing files, registers the pure-Rust virtual camera, installs WHQL-signed VB-CABLE virtual mic, sets Private firewall rules, enables Start in System Tray by default, auto-cleans old update installers, and suspends WebView2 when hidden for ~9 MB idle RAM. | [Download Windows Installer](https://camspeak.sheikhtech.workers.dev/download/windows) |
+| Android 8.0+ | `CamSpeak-Android-1.1.0.apk` | Universal signed APK supporting `arm64-v8a`, `armeabi-v7a`, and `x86_64` Android phones with Camera, Screen Share, GPU-composited Screen + Corner Facecam PiP, compact single-screen portrait layout with `Full 9:16` toggle, side-by-side landscape mode, true hardware camera and mic release on Off, synced notification stop control, and automatic old APK cleanup. | [Download Android APK](https://camspeak.sheikhtech.workers.dev/download/android) |
 
 Both apps verify updates over HTTPS against `https://camspeak.sheikhtech.workers.dev/latest.json` and check SHA-256 digests before launching any update.
 
@@ -37,6 +37,7 @@ If a Wi-Fi network changes or a cable is unplugged mid-call, click **Reconnect**
 ## Features and controls
 
 - Real Windows 11 virtual camera registered directly in Windows FrameServer with hardware H.264 decoding and zero green-bar artifacts.
+- Android Screen Share with optional GPU-composited rounded corner Facecam PiP (`GlPipCompositor` + `ScreenShareEncoder`) supporting live source switching between Camera, Screen, and Screen + Face, corner cycling, front or back facecam lens toggling, dynamic screen rotation resize, and un-mirrored 1280x720 30 fps output over the existing encrypted pipeline.
 - Dedicated virtual microphone pipeline running at 48 kHz mono PCM with acoustic echo cancellation, noise suppression, adaptive jitter buffer, and soft clipping limiter.
 - Dual transport over USB ADB reverse tunnel at roughly 1 to 2 ms latency or Wi-Fi LAN at roughly 5 ms latency.
 - Orientation control on both PC and Android supporting Auto physical sensor rotation, Horizontal 16:9, Vertical 9:16, manual 90 degree step rotation, and horizontal output mirroring.
