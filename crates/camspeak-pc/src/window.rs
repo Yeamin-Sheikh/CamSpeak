@@ -9,16 +9,17 @@ use crate::state::AppState;
 use crate::ui_server::trigger_reconnect_flow;
 use crate::updater::check_for_updates;
 use crate::vcam_host::VcamHost;
+use std::path::PathBuf;
 use std::sync::Arc;
 use tao::dpi::{LogicalSize, PhysicalPosition};
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
-use tao::window::WindowBuilder;
+use tao::window::{Icon as WindowIcon, WindowBuilder};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon as TrayIconImg, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
 use windows::Win32::System::Threading::WaitForSingleObject;
-use wry::WebViewBuilder;
+use wry::{WebContext, WebViewBuilder};
 
 const LOGO_PNG_BYTES: &[u8] = include_bytes!("../../../assets/logo/camspeak-512.png");
 
@@ -37,6 +38,24 @@ fn load_tray_icon() -> Option<TrayIconImg> {
     TrayIconImg::from_rgba(rgba.into_raw(), 32, 32).ok()
 }
 
+fn load_window_icon() -> Option<WindowIcon> {
+    let img = image::load_from_memory(LOGO_PNG_BYTES).ok()?;
+    let small = img.resize_exact(64, 64, image::imageops::FilterType::Lanczos3);
+    let rgba = small.to_rgba8();
+    WindowIcon::from_rgba(rgba.into_raw(), 64, 64).ok()
+}
+
+/// Resolves a guaranteed-writable WebView2 user-data directory under `%LOCALAPPDATA%\CamSpeak\WebView2`
+/// so running from read-only `C:\Program Files\CamSpeak` never fails with access denied.
+fn webview_data_dir() -> PathBuf {
+    let base = std::env::var("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| std::env::temp_dir());
+    let dir = base.join("CamSpeak").join("WebView2");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
 pub fn run_desktop_window(
     ui_port: u16,
     start_minimized: bool,
@@ -48,11 +67,15 @@ pub fn run_desktop_window(
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
 
-    let window = WindowBuilder::new()
+    let mut builder = WindowBuilder::new()
         .with_title("CamSpeak")
         .with_inner_size(LogicalSize::new(1080.0, 696.0))
         .with_min_inner_size(LogicalSize::new(900.0, 600.0))
-        .with_visible(false)
+        .with_visible(false);
+    if let Some(icon) = load_window_icon() {
+        builder = builder.with_window_icon(Some(icon));
+    }
+    let window = builder
         .build(&event_loop)
         .map_err(|e| format!("failed to build desktop window: {e}"))?;
 
@@ -67,7 +90,8 @@ pub fn run_desktop_window(
     }
 
     let url = format!("http://127.0.0.1:{ui_port}/");
-    let _webview = WebViewBuilder::new()
+    let mut web_context = WebContext::new(Some(webview_data_dir()));
+    let _webview = WebViewBuilder::with_web_context(&mut web_context)
         .with_url(&url)
         .with_devtools(cfg!(debug_assertions))
         .build(&window)

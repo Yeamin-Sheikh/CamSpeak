@@ -94,27 +94,40 @@ unsafe fn read_device_friendly_name(dev: &IMMDevice) -> Option<String> {
 }
 
 /// Checks if a virtual microphone cable (`CABLE Input` + `CABLE Output`) is currently installed.
+///
+/// Runs COM endpoint enumeration on a short-lived worker thread so it never initializes
+/// `COINIT_MULTITHREADED` on the main GUI thread (which requires STA `OleInitialize` for WebView2/tao).
 pub fn detect_virtual_mic_driver() -> (bool, String, String, Vec<String>) {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-    }
-    let renders = enumerate_endpoints(false);
-    let captures = enumerate_endpoints(true);
+    std::thread::Builder::new()
+        .name("camspeak-audio-probe".into())
+        .spawn(|| {
+            let com_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
+            let renders = enumerate_endpoints(false);
+            let captures = enumerate_endpoints(true);
+            if com_ok {
+                unsafe {
+                    CoUninitialize();
+                }
+            }
 
-    let playback_names: Vec<String> = renders.iter().map(|e| e.name.clone()).collect();
-    let cable_in = renders
-        .iter()
-        .find(|e| e.is_virtual_cable)
-        .map(|e| e.name.clone())
-        .unwrap_or_default();
-    let cable_out = captures
-        .iter()
-        .find(|e| e.is_virtual_cable)
-        .map(|e| e.name.clone())
-        .unwrap_or_default();
+            let playback_names: Vec<String> = renders.iter().map(|e| e.name.clone()).collect();
+            let cable_in = renders
+                .iter()
+                .find(|e| e.is_virtual_cable)
+                .map(|e| e.name.clone())
+                .unwrap_or_default();
+            let cable_out = captures
+                .iter()
+                .find(|e| e.is_virtual_cable)
+                .map(|e| e.name.clone())
+                .unwrap_or_default();
 
-    let installed = !cable_in.is_empty() && !cable_out.is_empty();
-    (installed, cable_in, cable_out, playback_names)
+            let installed = !cable_in.is_empty() && !cable_out.is_empty();
+            (installed, cable_in, cable_out, playback_names)
+        })
+        .ok()
+        .and_then(|h| h.join().ok())
+        .unwrap_or_else(|| (false, String::new(), String::new(), Vec::new()))
 }
 
 pub struct AudioOutEngine {
