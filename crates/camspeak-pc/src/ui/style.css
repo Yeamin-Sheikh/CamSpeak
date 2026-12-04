@@ -448,6 +448,21 @@ body {
   border: 1px solid var(--border);
 }
 
+.update-heading {
+  font-weight: 600;
+  color: var(--ink);
+  margin-bottom: 4px;
+}
+
+.update-notes-list {
+  margin: 0;
+  padding-left: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  line-height: 1.35;
+}
+
 .update-actions {
   display: flex;
   align-items: center;

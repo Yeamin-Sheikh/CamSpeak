@@ -103,6 +103,7 @@
   let lastCapsKey = "";
   let lastFormatKey = "";
   let lastOutputsKey = "";
+  let lastUpdateKey = "";
   let toastTimer = null;
   let previewPending = false;
 
@@ -376,13 +377,41 @@
     }
 
     if (upd) {
-      if (upd.update_available) {
-        updateSummary.textContent = `v${upd.latest_version} available: ${upd.notes || "Verified update ready."}`;
-        btnInstallUpdate.hidden = false;
-        btnInstallUpdate.textContent = `Download and install v${upd.latest_version}`;
-      } else {
-        updateSummary.textContent = `Up to date on v${upd.current_version} (checked Cloudflare).`;
-        btnInstallUpdate.hidden = true;
+      const updKey = JSON.stringify([upd.update_available, upd.latest_version, upd.current_version, upd.notes]);
+      if (updKey !== lastUpdateKey) {
+        lastUpdateKey = updKey;
+        if (upd.update_available) {
+          updateSummary.textContent = "";
+          const heading = document.createElement("div");
+          heading.className = "update-heading";
+          heading.textContent = `v${upd.latest_version} available`;
+          updateSummary.appendChild(heading);
+
+          const rawLines = String(upd.notes || "Verified update ready.")
+            .split(/\r?\n/)
+            .map((l) => l.trim())
+            .filter(Boolean);
+          const bulletLines = rawLines.filter((l) => /^[-*•]\s+/.test(l));
+          if (bulletLines.length > 0) {
+            const ul = document.createElement("ul");
+            ul.className = "update-notes-list";
+            for (const line of rawLines) {
+              const li = document.createElement("li");
+              li.textContent = line.replace(/^[-*•]\s+/, "");
+              ul.appendChild(li);
+            }
+            updateSummary.appendChild(ul);
+          } else {
+            const p = document.createElement("div");
+            p.textContent = rawLines.join(" ");
+            updateSummary.appendChild(p);
+          }
+          btnInstallUpdate.hidden = false;
+          btnInstallUpdate.textContent = `Download and install v${upd.latest_version}`;
+        } else {
+          updateSummary.textContent = `Up to date on v${upd.current_version} (checked Cloudflare).`;
+          btnInstallUpdate.hidden = true;
+        }
       }
     }
 

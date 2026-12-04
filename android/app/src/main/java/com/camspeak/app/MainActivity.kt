@@ -1456,7 +1456,7 @@ class MainActivity : ComponentActivity() {
                                     res.onSuccess { info ->
                                         updateInfo = info
                                         updateStatusNote = if (info.updateAvailable) {
-                                            "Update v${info.latestVersion} available: ${info.notes}"
+                                            "Update v${info.latestVersion} available:\n${info.notes}"
                                         } else {
                                             "Up to date on CamSpeak v${info.currentVersion}."
                                         }
