@@ -145,7 +145,7 @@ class MainActivity : ComponentActivity() {
             val targetSource = pendingScreenSource
             // Release Camera2 first so ScreenShareEncoder can acquire front/back facecam cleanly.
             cameraEncoder?.stop()
-            StreamForegroundService.onProjectionReady = { projection ->
+            StreamForegroundService.onProjectionReady = { projection, errReason ->
                 StreamForegroundService.onProjectionReady = null
                 if (projection != null) {
                     startScreenSharePipeline(projection, withFacecam = (targetSource == "screen_pip"))
@@ -153,8 +153,8 @@ class MainActivity : ComponentActivity() {
                     diagnostic = DiagnosticBanner(
                         code = "CS-CAM-402",
                         title = "Screen capture unavailable",
-                        reason = "Android could not create a MediaProjection session.",
-                        suggestion = "Tap Screen again and allow screen sharing.",
+                        reason = errReason ?: "Android could not create a MediaProjection session.",
+                        suggestion = "Keep CamSpeak in the foreground, tap Screen again, and allow screen sharing.",
                     )
                     resumeCameraAfterScreenShare()
                 }
@@ -166,24 +166,29 @@ class MainActivity : ComponentActivity() {
                     if (targetSource == "screen_pip") "Sharing Android screen with corner facecam"
                     else "Sharing Android screen",
                 )
+                putExtra(StreamForegroundService.EXTRA_INCLUDE_CAMERA, targetSource == "screen_pip")
                 putExtra(StreamForegroundService.EXTRA_RESULT_CODE, result.resultCode)
                 putExtra(StreamForegroundService.EXTRA_RESULT_DATA, result.data)
             }
-            try {
-                if (StreamForegroundService.isRunning) {
-                    startService(projIntent)
-                } else {
-                    ContextCompat.startForegroundService(this, projIntent)
+            // Post to decorView so Android 14-16 finishes resuming MainActivity after the system
+            // MediaProjection dialog closes before starting the mediaProjection foreground service.
+            window.decorView.post {
+                try {
+                    if (StreamForegroundService.isRunning) {
+                        startService(projIntent)
+                    } else {
+                        ContextCompat.startForegroundService(this, projIntent)
+                    }
+                } catch (e: Exception) {
+                    StreamForegroundService.onProjectionReady = null
+                    diagnostic = DiagnosticBanner(
+                        code = "CS-CAM-402",
+                        title = "Screen share blocked",
+                        reason = e.message ?: "Foreground service start failed.",
+                        suggestion = "Keep CamSpeak in the foreground when starting screen share.",
+                    )
+                    resumeCameraAfterScreenShare()
                 }
-            } catch (e: Exception) {
-                StreamForegroundService.onProjectionReady = null
-                diagnostic = DiagnosticBanner(
-                    code = "CS-CAM-402",
-                    title = "Screen share blocked",
-                    reason = e.message ?: "Foreground service start failed.",
-                    suggestion = "Keep CamSpeak in the foreground when starting screen share.",
-                )
-                resumeCameraAfterScreenShare()
             }
         }
     }
@@ -256,6 +261,16 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         if (StreamForegroundService.stoppedFromNotificationSeq != lastHandledNotifStopSeq) {
             syncStoppedFromNotification()
+        }
+        // Re-check runtime permissions in case the user granted Camera or Mic in Android App Settings.
+        val camOk = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+        val micOk = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        hasPermissions = camOk && micOk
+        if (hasPermissions && (cameras.isEmpty() || cameraEncoder == null || audioCapturer == null)) {
+            initCaptureHardware()
+            if (connectionState == "streaming") {
+                CamSpeakNative.nativeSendCapabilities(currentCapsJson())
+            }
         }
     }
 
@@ -424,23 +439,50 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /**
+     * Aligns active resolution, FPS, and bitrate with the selected lens's real hardware options
+     * so switching between a 1080p back lens and a 720p/480p front lens never asks Camera2
+     * for an unsupported format.
+     */
+    private fun alignFormatToCamera(cam: CameraInfoItem) {
+        if (cam.resolutions.isNotEmpty()) {
+            val chosenRes = cam.resolutions.firstOrNull { it.width == activeWidth && it.height == activeHeight }
+                ?: cam.resolutions.firstOrNull { it.width == 1280 && it.height == 720 }
+                ?: cam.resolutions.first()
+            activeWidth = chosenRes.width
+            activeHeight = chosenRes.height
+        }
+        if (cam.fpsOptions.isNotEmpty() && !cam.fpsOptions.contains(activeFps)) {
+            activeFps = cam.fpsOptions.firstOrNull { it == 30 } ?: cam.fpsOptions.first()
+        }
+        activeBitrateKbps = when {
+            activeWidth >= 1920 -> 6500
+            activeWidth >= 1280 -> 4500
+            else -> 2500
+        }
+    }
+
     private fun initCaptureHardware() {
         if (cameras.isEmpty()) {
             cameras = CapabilityProbe.probeCameras(this)
             val savedFacing = prefs.getString("camera_facing", "back") ?: "back"
             val chosen = cameras.firstOrNull { it.facing == savedFacing } ?: cameras.firstOrNull()
-            chosen?.let { cam ->
-                activeCameraId = cam.id
-                val preferred = cam.resolutions.firstOrNull { it.width == activeWidth && it.height == activeHeight }
-                    ?: cam.resolutions.firstOrNull { it.width == 1280 && it.height == 720 }
-                    ?: cam.resolutions.first()
-                activeWidth = preferred.width
-                activeHeight = preferred.height
+            if (chosen != null) {
+                activeCameraId = chosen.id
+                alignFormatToCamera(chosen)
+                savePrefs()
                 recomputeEffectiveRotation(pushCaps = false)
+            } else {
+                diagnostic = DiagnosticBanner(
+                    code = "CS-CAM-402",
+                    title = "No cameras detected",
+                    reason = "Android Camera2 returned zero accessible lenses on this device.",
+                    suggestion = "Verify Camera permission in Android App Settings, close other camera apps, and tap Retry camera.",
+                )
             }
         }
 
-        if (cameraEncoder == null) {
+        if (cameraEncoder == null && cameras.isNotEmpty()) {
             cameraEncoder = CameraEncoder(
                 context = this,
                 onError = { code, title, reason, suggestion ->
@@ -455,7 +497,9 @@ class MainActivity : ComponentActivity() {
                 },
             )
             cameraEncoder?.setVideoPaused(videoPaused)
-            startCameraPipeline()
+            if (streamSource == "camera") {
+                startCameraPipeline()
+            }
         }
 
         if (audioCapturer == null) {
@@ -469,6 +513,49 @@ class MainActivity : ComponentActivity() {
             )
             audioCapturer?.setMuted(audioMuted)
             audioCapturer?.start()
+        }
+    }
+
+    /**
+     * Re-probes Camera2 sensors from scratch and restarts the video pipeline so users can recover
+     * from transient HAL locks or newly granted Camera permissions in one tap.
+     */
+    private fun retryCameraHardware() {
+        val camOk = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+        val micOk = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        hasPermissions = camOk && micOk
+        if (!hasPermissions) {
+            checkOrRequestPermissions()
+            return
+        }
+        diagnostic = null
+        cameras = CapabilityProbe.probeCameras(this)
+        val chosen = cameras.firstOrNull { it.id == activeCameraId }
+            ?: cameras.firstOrNull { it.facing == (prefs.getString("camera_facing", "back") ?: "back") }
+            ?: cameras.firstOrNull()
+        if (chosen == null) {
+            diagnostic = DiagnosticBanner(
+                code = "CS-CAM-402",
+                title = "No cameras detected",
+                reason = "Android Camera2 returned zero accessible lenses on this device.",
+                suggestion = "Verify Camera permission in Android App Settings and close other apps using the camera.",
+            )
+            return
+        }
+        activeCameraId = chosen.id
+        alignFormatToCamera(chosen)
+        savePrefs()
+        recomputeEffectiveRotation(pushCaps = false)
+
+        if (cameraEncoder == null) {
+            initCaptureHardware()
+        } else if (streamSource == "camera") {
+            startCameraPipeline()
+            cameraEncoder?.setVideoPaused(videoPaused)
+            cameraEncoder?.setStreamingActive(connectionState == "streaming")
+        }
+        if (connectionState == "streaming") {
+            CamSpeakNative.nativeSendCapabilities(currentCapsJson())
         }
     }
 
@@ -661,6 +748,7 @@ class MainActivity : ComponentActivity() {
 
         val fgs = Intent(this, StreamForegroundService::class.java)
             .putExtra(StreamForegroundService.EXTRA_STATUS, "Streaming to $targetHost:$port ($effectiveMode)")
+            .putExtra(StreamForegroundService.EXTRA_INCLUDE_CAMERA, streamSource != "screen")
         try {
             if (StreamForegroundService.isRunning) {
                 startService(fgs)
@@ -809,6 +897,8 @@ class MainActivity : ComponentActivity() {
                     } else if (streamSource == "camera") {
                         activeCameraId = found.id
                         torchOn = false
+                        alignFormatToCamera(found)
+                        savePrefs()
                         recomputeEffectiveRotation(pushCaps = false)
                         startCameraPipeline()
                         cameraEncoder?.setStreamingActive(connectionState == "streaming")
@@ -817,10 +907,34 @@ class MainActivity : ComponentActivity() {
                 }
             }
             "set_video_format" -> {
-                activeWidth = cmd.optInt("width", activeWidth)
-                activeHeight = cmd.optInt("height", activeHeight)
-                activeFps = cmd.optInt("fps", activeFps)
-                activeBitrateKbps = cmd.optInt("bitrate_kbps", activeBitrateKbps)
+                val reqW = cmd.optInt("width", activeWidth)
+                val reqH = cmd.optInt("height", activeHeight)
+                val reqFps = cmd.optInt("fps", activeFps)
+                val cam = activeCameraInfo()
+                if (cam != null && cam.resolutions.isNotEmpty()) {
+                    val matched = cam.resolutions.firstOrNull { it.width == reqW && it.height == reqH }
+                        ?: cam.resolutions.minByOrNull { kotlin.math.abs(it.width - reqW) + kotlin.math.abs(it.height - reqH) }
+                        ?: cam.resolutions.first()
+                    activeWidth = matched.width
+                    activeHeight = matched.height
+                } else {
+                    activeWidth = reqW
+                    activeHeight = reqH
+                }
+                activeFps = if (cam != null && cam.fpsOptions.isNotEmpty() && !cam.fpsOptions.contains(reqFps)) {
+                    cam.fpsOptions.firstOrNull { it == 30 } ?: cam.fpsOptions.first()
+                } else {
+                    reqFps
+                }
+                activeBitrateKbps = cmd.optInt(
+                    "bitrate_kbps",
+                    when {
+                        activeWidth >= 1920 -> 6500
+                        activeWidth >= 1280 -> 4500
+                        else -> 2500
+                    },
+                )
+                savePrefs()
                 if (streamSource == "camera") {
                     startCameraPipeline()
                     cameraEncoder?.setStreamingActive(connectionState == "streaming")
@@ -919,6 +1033,7 @@ class MainActivity : ComponentActivity() {
 
         activeCameraId = target.id
         torchOn = false
+        alignFormatToCamera(target)
         savePrefs()
         recomputeEffectiveRotation(pushCaps = false)
         startCameraPipeline()
@@ -1397,6 +1512,68 @@ class MainActivity : ComponentActivity() {
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
                                 Text("Grant camera and mic access")
+                            }
+                        }
+                    }
+                }
+
+                // Actionable Error / Diagnostic Banner pinned at the top so camera, encoder,
+                // or screen-share errors are immediately visible without scrolling.
+                diagnostic?.let { err ->
+                    Surface(
+                        color = colors.surface,
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.dp, colors.error),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = err.title,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = colors.error,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Text(
+                                    text = err.code,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = colors.onSurfaceVariant,
+                                )
+                            }
+                            Text(
+                                text = err.reason,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.onSurface,
+                            )
+                            Text(
+                                text = "Fix: ${err.suggestion}",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.Medium,
+                                color = colors.onSurfaceVariant,
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                CompactControlButton(
+                                    label = "Retry camera",
+                                    active = false,
+                                    modifier = Modifier.weight(1f),
+                                    onClick = { retryCameraHardware() },
+                                )
+                                CompactControlButton(
+                                    label = "Dismiss",
+                                    active = false,
+                                    modifier = Modifier.weight(0.7f),
+                                    onClick = { diagnostic = null },
+                                )
                             }
                         }
                     }
@@ -2098,48 +2275,6 @@ class MainActivity : ComponentActivity() {
                                         .padding(horizontal = 8.dp, vertical = 3.dp),
                                 )
                             }
-                        }
-                    }
-                }
-
-                // Actionable Error / Diagnostic Banner
-                diagnostic?.let { err ->
-                    Surface(
-                        color = colors.surface,
-                        shape = RoundedCornerShape(8.dp),
-                        border = BorderStroke(1.dp, colors.error),
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(12.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                            ) {
-                                Text(
-                                    text = err.title,
-                                    style = MaterialTheme.typography.titleSmall,
-                                    color = colors.error,
-                                )
-                                Text(
-                                    text = err.code,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = colors.onSurfaceVariant,
-                                )
-                            }
-                            Text(
-                                text = err.reason,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = colors.onSurface,
-                            )
-                            Text(
-                                text = "Fix: ${err.suggestion}",
-                                style = MaterialTheme.typography.bodySmall,
-                                fontWeight = FontWeight.Medium,
-                                color = colors.onSurfaceVariant,
-                            )
                         }
                     }
                 }

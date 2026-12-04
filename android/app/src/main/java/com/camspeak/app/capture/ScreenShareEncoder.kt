@@ -9,7 +9,6 @@ import android.hardware.camera2.CaptureRequest
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.MediaCodec
-import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.media.projection.MediaProjection
 import android.os.Build
@@ -17,7 +16,6 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
 import android.util.DisplayMetrics
-import android.util.Range
 import android.view.Surface
 import android.view.WindowManager
 import com.camspeak.app.nativebridge.CamSpeakNative
@@ -26,12 +24,14 @@ import java.util.concurrent.atomic.AtomicBoolean
 /**
  * Hardware-accelerated Android Screen Share + optional Corner Facecam H.264 encoder.
  *
- * Captures the Android screen via `MediaProjection` + `VirtualDisplay` into an OpenGL ES
- * texture, optionally composites a live Camera2 facecam in any corner via `GlPipCompositor`,
- * and feeds the composited 1280x720 30fps stream directly into hardware `MediaCodec` -> Rust JNI.
- *
- * Emits `rotationDeg = 0` so text on the shared screen renders razor-sharp and upright on Windows
- * with zero CPU rotation or mirroring distortion.
+ * Cross-OEM resilience:
+ * - Uses `VideoCodecHelper` progressive H.264 encoder tiers (never crashes on Exynos, Qualcomm,
+ *   MediaTek, or Xiaomi encoders that reject `KEY_LATENCY` or `KEY_PREPEND_HEADER_TO_SYNC_FRAMES`).
+ * - Manually prepends SPS/PPS on IDR keyframes when the encoder omits inline headers.
+ * - Uses real supported FPS ranges and AF modes on the corner facecam lens.
+ * - If OpenGL ES EGL surface initialization ever fails on an unusual GPU driver, falls back
+ *   automatically to direct `VirtualDisplay -> MediaCodec` surface capture so screen sharing
+ *   still works cleanly.
  */
 class ScreenShareEncoder(
     private val context: Context,
@@ -55,8 +55,8 @@ class ScreenShareEncoder(
     private var camDevice: CameraDevice? = null
     private var camSession: CameraCaptureSession? = null
 
-    private val outWidth = 1280
-    private val outHeight = 720
+    private var outWidth = 1280
+    private var outHeight = 720
     private val outFps = 30
     private val outBitrateKbps = 5500
 
@@ -97,8 +97,6 @@ class ScreenShareEncoder(
     fun setStreamingActive(active: Boolean) {
         streamingActive = active
         if (active) {
-            // Always push VideoConfig (even with empty SPS/PPS when KEY_PREPEND_HEADER_TO_SYNC_FRAMES
-            // embeds SPS/PPS in IDR frames) so PC immediately receives rotationDeg = 0.
             CamSpeakNative.nativePushVideoConfig(
                 outWidth,
                 outHeight,
@@ -132,12 +130,11 @@ class ScreenShareEncoder(
         bgHandler?.post {
             if (!running.get()) return@post
             if (paused) {
-                // Release Camera2 facecam hardware while sharing is paused.
                 closeFacecam()
                 compositor?.clearCameraFrame()
             } else {
                 val info = activeCamInfo
-                if (facecamEnabled && info != null) {
+                if (facecamEnabled && info != null && compositor != null) {
                     openFacecam(info)
                 }
                 requestKeyframe()
@@ -149,16 +146,13 @@ class ScreenShareEncoder(
         compositor?.pipCorner = corner
     }
 
-    /**
-     * Toggles the corner facecam overlay live without interrupting the active screen share.
-     */
     fun setFacecamEnabled(enabled: Boolean, camInfo: CameraInfoItem?) {
         facecamEnabled = enabled
         activeCamInfo = camInfo
         compositor?.facecamEnabled = enabled
         bgHandler?.post {
             if (!running.get()) return@post
-            if (enabled && camInfo != null) {
+            if (enabled && camInfo != null && compositor != null) {
                 openFacecam(camInfo)
             } else {
                 closeFacecam()
@@ -169,7 +163,7 @@ class ScreenShareEncoder(
 
     fun switchFacecamLens(camInfo: CameraInfoItem) {
         activeCamInfo = camInfo
-        if (!facecamEnabled || !running.get()) return
+        if (!facecamEnabled || !running.get() || compositor == null) return
         bgHandler?.post {
             closeFacecam()
             openFacecam(camInfo)
@@ -198,6 +192,8 @@ class ScreenShareEncoder(
         startThread()
         running.set(true)
         rotationDeg = 0
+        outWidth = 1280
+        outHeight = 720
         streamingActive = currentlyStreaming
         facecamEnabled = enableFacecam
         activeCamInfo = facecamInfo
@@ -212,32 +208,55 @@ class ScreenShareEncoder(
         try {
             setupMediaCodec()
             val encSurf = encoderSurface ?: throw IllegalStateException("Encoder surface unavailable")
-            val comp = GlPipCompositor(encSurf, outWidth, outHeight, outFps).apply {
-                facecamEnabled = enableFacecam
-                pipCorner = corner
-            }
-            comp.start(vdW, vdH, 640, 480)
-            compositor = comp
 
+            // Android 14+ requires registering MediaProjection.Callback BEFORE createVirtualDisplay().
             projection.registerCallback(projectionCallback, bgHandler)
-            val screenSurf = comp.screenInputSurface ?: throw IllegalStateException("GL screen surface missing")
+
+            val targetSurface: Surface
+            val targetVdW: Int
+            val targetVdH: Int
+
+            // Prefer OpenGL ES compositor (aspect-fits screen + live rounded facecam PiP + steady 30fps).
+            // If GPU/EGL init fails on an exotic driver, fall back to direct VirtualDisplay -> MediaCodec.
+            val glComp = try {
+                GlPipCompositor(encSurf, outWidth, outHeight, outFps).apply {
+                    facecamEnabled = enableFacecam
+                    pipCorner = corner
+                    start(vdW, vdH, 640, 480)
+                }
+            } catch (_: Throwable) {
+                null
+            }
+
+            if (glComp != null && glComp.screenInputSurface != null) {
+                compositor = glComp
+                targetSurface = glComp.screenInputSurface!!
+                targetVdW = vdW
+                targetVdH = vdH
+            } else {
+                // Direct fallback: feed VirtualDisplay directly into hardware MediaCodec surface.
+                targetSurface = encSurf
+                targetVdW = outWidth
+                targetVdH = outHeight
+                currentVdW = outWidth
+                currentVdH = outHeight
+            }
+
             virtualDisplay = projection.createVirtualDisplay(
                 "CamSpeakScreen",
-                vdW,
-                vdH,
+                targetVdW,
+                targetVdH,
                 dpi,
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-                screenSurf,
+                targetSurface,
                 null,
                 bgHandler,
             )
             displayManager.registerDisplayListener(displayListener, bgHandler)
 
-            if (enableFacecam && facecamInfo != null) {
+            if (enableFacecam && facecamInfo != null && compositor != null) {
                 bgHandler?.post { openFacecam(facecamInfo) }
             }
-            // Push VideoConfig immediately so PC resets rotation from Camera's 90° to 0°
-            // without waiting for csd-0 (which Android 12+ omits when prepending SPS/PPS to IDR).
             if (currentlyStreaming) {
                 CamSpeakNative.nativePushVideoConfig(outWidth, outHeight, outFps, rotationDeg, ByteArray(0))
                 requestKeyframe()
@@ -254,7 +273,6 @@ class ScreenShareEncoder(
     }
 
     private fun computeVirtualDisplaySize(srcW: Int, srcH: Int): Pair<Int, Int> {
-        // Keep VirtualDisplay crisp yet memory-light (longest side <= 1280px, even dimensions).
         val scale = (1280f / maxOf(srcW, srcH).coerceAtLeast(1)).coerceAtMost(1f)
         val w = ((srcW * scale).toInt() and 0xFFFE).coerceAtLeast(320)
         val h = ((srcH * scale).toInt() and 0xFFFE).coerceAtLeast(320)
@@ -262,6 +280,7 @@ class ScreenShareEncoder(
     }
 
     private fun resizeCaptureIfNeeded(rawW: Int, rawH: Int, dpi: Int) {
+        if (compositor == null) return
         val (newW, newH) = computeVirtualDisplaySize(rawW, rawH)
         if (newW == currentVdW && newH == currentVdH) return
         currentVdW = newW
@@ -324,7 +343,11 @@ class ScreenShareEncoder(
         closeFacecam()
         val handler = bgHandler ?: return
         val comp = compositor ?: return
-        // Pick a lightweight 4:3/16:9 size (e.g. 640x480 or 1280x720) ideal for a crisp corner PiP.
+        val chars = try {
+            cameraManager.getCameraCharacteristics(info.id)
+        } catch (_: Exception) {
+            null
+        }
         val pref = info.resolutions.minByOrNull { kotlin.math.abs(it.width - 640) }
         val camW = pref?.width ?: 640
         val camH = pref?.height ?: 480
@@ -335,25 +358,35 @@ class ScreenShareEncoder(
                 info.id,
                 object : CameraDevice.StateCallback() {
                     override fun onOpened(camera: CameraDevice) {
-                        if (!running.get() || !facecamEnabled) {
+                        if (!running.get() || !facecamEnabled || videoPaused.get()) {
                             camera.close()
                             return
                         }
                         camDevice = camera
                         val surf = compositor?.cameraInputSurface ?: return
                         try {
-                            val req = camera.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
+                            val req = try {
+                                camera.createCaptureRequest(CameraDevice.TEMPLATE_RECORD)
+                            } catch (_: Exception) {
+                                camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
+                            }.apply {
                                 addTarget(surf)
-                                set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+                                if (chars != null) {
+                                    CapabilityProbe.chooseBestAfMode(chars)?.let { af ->
+                                        set(CaptureRequest.CONTROL_AF_MODE, af)
+                                    }
+                                    CapabilityProbe.chooseBestFpsRange(chars, 30)?.let { rng ->
+                                        set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, rng)
+                                    }
+                                }
                                 set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
-                                set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(15, 30))
                             }
                             @Suppress("DEPRECATION")
                             camera.createCaptureSession(
                                 listOf(surf),
                                 object : CameraCaptureSession.StateCallback() {
                                     override fun onConfigured(session: CameraCaptureSession) {
-                                        if (!running.get() || !facecamEnabled) {
+                                        if (!running.get() || !facecamEnabled || videoPaused.get()) {
                                             session.close()
                                             return
                                         }
@@ -400,104 +433,99 @@ class ScreenShareEncoder(
         val dm = context.resources.displayMetrics
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             val bounds = wm.currentWindowMetrics.bounds
-            Triple(bounds.width(), bounds.height(), dm.densityDpi.coerceAtLeast(160))
+            Triple(bounds.width().coerceAtLeast(320), bounds.height().coerceAtLeast(320), dm.densityDpi.coerceAtLeast(160))
         } else {
             val out = DisplayMetrics()
             @Suppress("DEPRECATION")
             wm.defaultDisplay.getRealMetrics(out)
-            Triple(out.widthPixels, out.heightPixels, out.densityDpi.coerceAtLeast(160))
+            Triple(out.widthPixels.coerceAtLeast(320), out.heightPixels.coerceAtLeast(320), out.densityDpi.coerceAtLeast(160))
         }
     }
 
     private fun setupMediaCodec() {
-        val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-        val fmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, outWidth, outHeight).apply {
-            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-            setInteger(MediaFormat.KEY_BIT_RATE, outBitrateKbps * 1000)
-            setInteger(MediaFormat.KEY_FRAME_RATE, outFps)
-            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-            setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                setInteger(MediaFormat.KEY_PREPEND_HEADER_TO_SYNC_FRAMES, 1)
+        val callback = object : MediaCodec.Callback() {
+            override fun onInputBufferAvailable(mc: MediaCodec, index: Int) {}
+
+            override fun onOutputBufferAvailable(
+                mc: MediaCodec,
+                index: Int,
+                info: MediaCodec.BufferInfo,
+            ) {
+                try {
+                    val buf = mc.getOutputBuffer(index)
+                    if (buf != null && info.size > 0) {
+                        buf.position(info.offset)
+                        buf.limit(info.offset + info.size)
+                        val data = ByteArray(info.size)
+                        buf.get(data)
+
+                        val isConfig = (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
+                        val isKey = (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
+
+                        if (isConfig) {
+                            latestSpsPps = data
+                            if (streamingActive) {
+                                CamSpeakNative.nativePushVideoConfig(outWidth, outHeight, outFps, rotationDeg, data)
+                            }
+                        } else if (streamingActive && !videoPaused.get()) {
+                            val outFrame = VideoCodecHelper.ensureSpsPpsOnKeyframe(
+                                frame = data,
+                                isKey = isKey,
+                                cachedSpsPps = latestSpsPps,
+                            )
+                            CamSpeakNative.nativePushVideoFrame(outFrame, info.presentationTimeUs, isKey)
+                        }
+                    }
+                } catch (_: Exception) {
+                } finally {
+                    try {
+                        mc.releaseOutputBuffer(index, false)
+                    } catch (_: Exception) {
+                    }
+                }
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                setInteger(MediaFormat.KEY_LATENCY, 1)
+
+            override fun onError(mc: MediaCodec, e: MediaCodec.CodecException) {
+                onError(
+                    "CS-CAM-401",
+                    "Screen encoder interrupted",
+                    e.diagnosticInfo,
+                    "Switch back to Camera or restart screen sharing.",
+                )
+            }
+
+            override fun onOutputFormatChanged(mc: MediaCodec, format: MediaFormat) {
+                val csd0 = format.getByteBuffer("csd-0")
+                val csd1 = format.getByteBuffer("csd-1")
+                if (csd0 != null) {
+                    val b0 = ByteArray(csd0.remaining()).also { csd0.duplicate().get(it) }
+                    val b1 = if (csd1 != null) {
+                        ByteArray(csd1.remaining()).also { csd1.duplicate().get(it) }
+                    } else {
+                        ByteArray(0)
+                    }
+                    val combined = b0 + b1
+                    latestSpsPps = combined
+                    if (streamingActive) {
+                        CamSpeakNative.nativePushVideoConfig(outWidth, outHeight, outFps, rotationDeg, combined)
+                    }
+                } else if (streamingActive) {
+                    CamSpeakNative.nativePushVideoConfig(outWidth, outHeight, outFps, rotationDeg, ByteArray(0))
+                }
             }
         }
 
-        codec.setCallback(
-            object : MediaCodec.Callback() {
-                override fun onInputBufferAvailable(mc: MediaCodec, index: Int) {}
-
-                override fun onOutputBufferAvailable(
-                    mc: MediaCodec,
-                    index: Int,
-                    info: MediaCodec.BufferInfo,
-                ) {
-                    try {
-                        val buf = mc.getOutputBuffer(index)
-                        if (buf != null && info.size > 0) {
-                            buf.position(info.offset)
-                            buf.limit(info.offset + info.size)
-                            val data = ByteArray(info.size)
-                            buf.get(data)
-
-                            val isConfig = (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
-                            val isKey = (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
-
-                            if (isConfig) {
-                                latestSpsPps = data
-                                if (streamingActive) {
-                                    CamSpeakNative.nativePushVideoConfig(outWidth, outHeight, outFps, rotationDeg, data)
-                                }
-                            } else if (streamingActive && !videoPaused.get()) {
-                                CamSpeakNative.nativePushVideoFrame(data, info.presentationTimeUs, isKey)
-                            }
-                        }
-                    } catch (_: Exception) {
-                    } finally {
-                        try {
-                            mc.releaseOutputBuffer(index, false)
-                        } catch (_: Exception) {
-                        }
-                    }
-                }
-
-                override fun onError(mc: MediaCodec, e: MediaCodec.CodecException) {
-                    onError(
-                        "CS-CAM-401",
-                        "Screen encoder interrupted",
-                        e.diagnosticInfo,
-                        "Switch back to Camera or restart screen sharing.",
-                    )
-                }
-
-                override fun onOutputFormatChanged(mc: MediaCodec, format: MediaFormat) {
-                    val csd0 = format.getByteBuffer("csd-0")
-                    val csd1 = format.getByteBuffer("csd-1")
-                    if (csd0 != null) {
-                        val b0 = ByteArray(csd0.remaining()).also { csd0.duplicate().get(it) }
-                        val b1 = if (csd1 != null) {
-                            ByteArray(csd1.remaining()).also { csd1.duplicate().get(it) }
-                        } else {
-                            ByteArray(0)
-                        }
-                        val combined = b0 + b1
-                        latestSpsPps = combined
-                        if (streamingActive) {
-                            CamSpeakNative.nativePushVideoConfig(outWidth, outHeight, outFps, rotationDeg, combined)
-                        }
-                    } else if (streamingActive) {
-                        CamSpeakNative.nativePushVideoConfig(outWidth, outHeight, outFps, rotationDeg, ByteArray(0))
-                    }
-                }
-            },
-            bgHandler,
+        val configured = VideoCodecHelper.createAndConfigureAvcEncoder(
+            requestedWidth = outWidth,
+            requestedHeight = outHeight,
+            fps = outFps,
+            bitrateKbps = outBitrateKbps,
+            callback = callback,
+            callbackHandler = bgHandler,
         )
-
-        codec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-        encoderSurface = codec.createInputSurface()
-        codec.start()
-        mediaCodec = codec
+        outWidth = configured.width
+        outHeight = configured.height
+        mediaCodec = configured.codec
+        encoderSurface = configured.inputSurface
     }
 }

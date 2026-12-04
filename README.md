@@ -18,8 +18,8 @@ Send the two links below to anyone running Windows 11 and Android. No extra driv
 
 | Platform | Package | Details | Download |
 | :--- | :--- | :--- | :--- |
-| Windows 11 x64 | `CamSpeak-Setup-1.1.1.exe` | Installs CamSpeak, stops any background instance cleanly before replacing files, registers the pure-Rust virtual camera, installs WHQL-signed VB-CABLE virtual mic, sets Private firewall rules, enables Start in System Tray by default, auto-cleans old update installers, uses lock-free atomic rotation sync + MFT flush on stream switch, and suspends WebView2 when hidden for ~9 MB idle RAM. | [Download Windows Installer](https://camspeak.sheikhtech.workers.dev/download/windows) |
-| Android 8.0+ | `CamSpeak-Android-1.1.1.apk` | Universal signed APK supporting `arm64-v8a`, `armeabi-v7a`, and `x86_64` Android phones with Camera, Screen Share, GPU-composited Screen + Corner Facecam PiP, single-screen portrait layout with side-by-side uncropped 9:16 vertical preview and upright 16:9 horizontal preview, true hardware camera and mic release on Off, synced notification stop control, and automatic old APK cleanup. | [Download Android APK](https://camspeak.sheikhtech.workers.dev/download/android) |
+| Windows 11 x64 | `CamSpeak-Setup-1.1.2.exe` | Installs CamSpeak, stops any background instance cleanly before replacing files, registers the pure-Rust virtual camera, installs WHQL-signed VB-CABLE virtual mic, sets Private firewall rules, enables Start in System Tray by default, auto-cleans old update installers, uses lock-free atomic rotation sync + MFT flush on stream switch, and suspends WebView2 when hidden for ~9 MB idle RAM. | [Download Windows Installer](https://camspeak.sheikhtech.workers.dev/download/windows) |
+| Android 8.0+ | `CamSpeak-Android-1.1.2.apk` | Universal signed APK supporting `arm64-v8a`, `armeabi-v7a`, and `x86_64` Android 8-16 phones across Samsung, Xiaomi, Pixel, Oppo, Realme, Vivo, OnePlus, Motorola, MediaTek, and Unisoc with multi-pass Camera2 probing, 5-tier hardware/software H.264 encoder fallback (`VideoCodecHelper`), OpenGL/direct Screen Share + Corner Facecam PiP, Android 14-16 safe Foreground Service masks, true hardware camera and mic release on Off, and automatic old APK cleanup. | [Download Android APK](https://camspeak.sheikhtech.workers.dev/download/android) |
 
 Both apps verify updates over HTTPS against `https://camspeak.sheikhtech.workers.dev/latest.json` and check SHA-256 digests before launching any update.
 
@@ -73,7 +73,7 @@ CamSpeak/
 │   ├── camspeak-vcam/           Pure-Rust Windows 11 Media Foundation virtual camera COM DLL
 │   ├── camspeak-pc/             Windows desktop WebView2 app, System Tray, WASAPI mic, ADB manager, updater
 │   └── camspeak-android-jni/    Native Rust JNI library compiled for arm64-v8a, armeabi-v7a, x86_64
-├── android/                     Kotlin and Jetpack Compose Android client with Camera2, MediaCodec, ZXing QR
+├── android/                     Kotlin and Jetpack Compose Android client with Camera2, multi-tier H.264 VideoCodecHelper, EGL PiP compositor, ZXing QR
 ├── installer/
 │   └── CamSpeak.iss             Inno Setup 6 Windows 11 installer script
 └── scripts/
