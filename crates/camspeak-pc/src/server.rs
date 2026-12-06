@@ -10,7 +10,7 @@
 
 use crate::decoder::{H264Decoder, rotate_nv12};
 use crate::qr::discover_lan_ipv4s;
-use crate::state::{AppState, PreviewFrame};
+use crate::state::{AppState, H264PreviewFrame, PreviewFrame};
 use crate::vcam_host::VcamHost;
 use camspeak_core::crypto::{
     HandshakeState, Role, SessionCipher, decode_nonce_hex, generate_session_id, verify_mac_hex,
@@ -498,6 +498,7 @@ async fn handle_client(
             tel.capabilities = Some(caps);
         }
     }
+    state.speaker_loopback.set_streaming(true);
 
     // Spawn dedicated OS decode thread (bounded channel of 4 frames -> drops stale frames cleanly under load).
     let (dec_tx, dec_rx) = std::sync::mpsc::sync_channel::<DecodeMsg>(4);
@@ -729,19 +730,28 @@ fn run_decode_worker(
     }
 
     let mut decoder: Option<H264Decoder> = None;
+    let mut webcodecs_params = camspeak_core::video::H264ParameterCache::default();
+    let mut coded_w: u16 = 1280;
+    let mut coded_h: u16 = 720;
     let mut active_fps: u32 = 30;
     let mut fps_counter: u32 = 0;
     let mut fps_window = Instant::now();
     let mut last_preview_push = Instant::now() - Duration::from_secs(1);
-    let mut preview_nv12 = vec![0u8; 640 * 360 * 3 / 2];
-    let mut preview_rgb = vec![0u8; 640 * 360 * 3];
+    let mut preview_nv12 = vec![0u8; 1280 * 720 * 3 / 2];
+    let mut preview_rgb = vec![0u8; 1280 * 720 * 3];
 
     while let Ok(msg) = rx.recv() {
         match msg {
             DecodeMsg::Shutdown => break,
             DecodeMsg::Config { meta, sps_pps } => {
                 active_fps = (meta.fps as u32).clamp(15, 60);
+                coded_w = meta.width.clamp(160, 3840) as u16;
+                coded_h = meta.height.clamp(120, 2160) as u16;
                 active_rotation.store((meta.rotation_deg / 90) * 90 % 360, Ordering::Release);
+                if !sps_pps.is_empty() {
+                    webcodecs_params.ingest(&sps_pps);
+                }
+                *state.latest_h264_keyframe.lock() = None;
                 if decoder.is_none() {
                     match H264Decoder::new(meta.width, meta.height, active_fps) {
                         Ok(mut d) => {
@@ -763,6 +773,38 @@ fn run_decode_worker(
                 if *state.local_video_paused.lock() {
                     vcam.set_paused();
                     continue;
+                }
+                // Zero-CPU GPU preview passthrough: forward Annex-B H.264 straight to WebCodecs
+                // canvases (main window + Pop-out Screen Viewer) without any CPU RGB/JPEG encode.
+                webcodecs_params.ingest(&annex_b);
+                let is_idr = camspeak_core::video::contains_idr_nal(&annex_b);
+                if is_idr || state.h264_preview_tx.receiver_count() > 0 {
+                    let payload = if is_idr {
+                        webcodecs_params.ensure_idr_prefixed(&annex_b)
+                    } else {
+                        annex_b.clone()
+                    };
+                    let rot_now = active_rotation.load(Ordering::Acquire);
+                    let mir_now = state.config.lock().mirror_output;
+                    let flags: u8 = (if is_idr { 1 } else { 0 }) | (if mir_now { 2 } else { 0 });
+                    let mut pkt = Vec::with_capacity(16 + payload.len());
+                    pkt.push(0x01u8);
+                    pkt.push(flags);
+                    pkt.extend_from_slice(&coded_w.to_le_bytes());
+                    pkt.extend_from_slice(&coded_h.to_le_bytes());
+                    pkt.extend_from_slice(&rot_now.to_le_bytes());
+                    pkt.extend_from_slice(&pts_us.to_le_bytes());
+                    pkt.extend_from_slice(&payload);
+                    let pkt_arc = Arc::new(pkt);
+                    if is_idr {
+                        *state.latest_h264_keyframe.lock() = Some(pkt_arc.clone());
+                    }
+                    if state.h264_preview_tx.receiver_count() > 0 {
+                        let _ = state.h264_preview_tx.send(H264PreviewFrame {
+                            packet: pkt_arc,
+                            is_key: is_idr,
+                        });
+                    }
                 }
                 if decoder.is_none() {
                     match H264Decoder::new(1280, 720, active_fps) {
@@ -806,18 +848,18 @@ fn run_decode_worker(
                                     }
                                 }
 
-                                // 2. Encode lightweight preview JPEG ONLY if local UI window is subscribed (max 25fps).
+                                // 2. Fallback JPEG preview ONLY runs if a non-WebCodecs client is subscribed (0% CPU normally).
                                 if state.preview_tx.receiver_count() > 0
                                     && last_preview_push.elapsed() >= Duration::from_millis(40)
                                 {
                                     last_preview_push = Instant::now();
-                                    // Keep aspect ratio within 640x360 box for crisp low-CPU preview.
+                                    // Crisp 1280x720 bilinear fallback JPEG for environments without WebCodecs.
                                     let (pw, ph) = if fw >= fh {
-                                        let h = ((640 * fh) / fw.max(1)) & !1;
-                                        (640usize, h.clamp(180, 360))
+                                        let h = ((1280 * fh) / fw.max(1)) & !1;
+                                        (1280usize.min(fw), h.clamp(180, 720))
                                     } else {
-                                        let w = ((360 * fw) / fh.max(1)) & !1;
-                                        (w.clamp(180, 640), 360usize)
+                                        let w = ((720 * fw) / fh.max(1)) & !1;
+                                        (w.clamp(180, 1280), 720usize.min(fh))
                                     };
                                     let nv_need = pw * ph * 3 / 2;
                                     if preview_nv12.len() < nv_need {
@@ -842,8 +884,8 @@ fn run_decode_worker(
                                         &mut preview_rgb[..rgb_need],
                                     );
 
-                                    let mut jpeg_out = Vec::with_capacity(32 * 1024);
-                                    let enc = jpeg_encoder::Encoder::new(&mut jpeg_out, 78);
+                                    let mut jpeg_out = Vec::with_capacity(96 * 1024);
+                                    let enc = jpeg_encoder::Encoder::new(&mut jpeg_out, 86);
                                     if enc
                                         .encode(
                                             &preview_rgb[..rgb_need],

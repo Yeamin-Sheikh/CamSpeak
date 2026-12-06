@@ -30,16 +30,17 @@ object VideoCodecHelper {
 
     private data class FormatTier(
         val label: String,
+        val includeHighProfile: Boolean,
         val includeVbr: Boolean,
         val includePrependHeaders: Boolean,
         val includeLowLatency: Boolean,
     )
 
     private val tiers = listOf(
-        FormatTier("full-low-latency", includeVbr = true, includePrependHeaders = true, includeLowLatency = true),
-        FormatTier("no-latency-key", includeVbr = true, includePrependHeaders = true, includeLowLatency = false),
-        FormatTier("no-prepend-no-latency", includeVbr = true, includePrependHeaders = false, includeLowLatency = false),
-        FormatTier("minimal-baseline", includeVbr = false, includePrependHeaders = false, includeLowLatency = false),
+        FormatTier("high-low-latency", includeHighProfile = true, includeVbr = true, includePrependHeaders = true, includeLowLatency = true),
+        FormatTier("high-no-latency", includeHighProfile = true, includeVbr = true, includePrependHeaders = true, includeLowLatency = false),
+        FormatTier("vbr-no-prepend", includeHighProfile = false, includeVbr = true, includePrependHeaders = false, includeLowLatency = false),
+        FormatTier("minimal-baseline", includeHighProfile = false, includeVbr = false, includePrependHeaders = false, includeLowLatency = false),
     )
 
     fun createAndConfigureAvcEncoder(
@@ -49,52 +50,46 @@ object VideoCodecHelper {
         bitrateKbps: Int,
         callback: MediaCodec.Callback,
         callbackHandler: Handler?,
+        preferHighProfile: Boolean = false,
+        iFrameIntervalSec: Int = 1,
     ): ConfiguredEncoder {
         val safeFps = fps.coerceIn(15, 60)
         val safeBitrate = (bitrateKbps.coerceIn(800, 16000)) * 1000
+        val safeIFrame = iFrameIntervalSec.coerceIn(1, 5)
         val baseW = (requestedWidth.coerceAtLeast(320) and 0xFFFE)
         val baseH = (requestedHeight.coerceAtLeast(240) and 0xFFFE)
         var lastError: Throwable? = null
+
+        // If 1080p is requested, automatically keep a 720p fallback dimension so older budget
+        // chipsets that cap hardware H.264 encode at 720p still start cleanly.
+        val dimAttempts = if (baseW >= 1920 && baseH >= 1080) {
+            listOf(Pair(baseW, baseH), Pair(1280, 720))
+        } else {
+            listOf(Pair(baseW, baseH))
+        }
 
         // Build ordered candidate list: default platform encoder first, then all explicit
         // hardware AVC encoders, and finally software AVC encoders (c2.android.avc.encoder / OMX.google).
         val candidates = collectAvcEncoderCandidates()
 
         // 1. Try default platform encoder via createEncoderByType across progressive format tiers.
-        for (tier in tiers) {
-            var codec: MediaCodec? = null
-            var surface: Surface? = null
-            try {
-                codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-                val (alignedW, alignedH) = alignSizeForCodec(codec.codecInfo, baseW, baseH)
-                val fmt = buildFormat(alignedW, alignedH, safeFps, safeBitrate, tier)
-                codec.setCallback(callback, callbackHandler)
-                codec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                surface = codec.createInputSurface()
-                codec.start()
-                return ConfiguredEncoder(
-                    codec = codec,
-                    inputSurface = surface,
-                    width = alignedW,
-                    height = alignedH,
-                    codecName = "${codec.name} (${tier.label})",
-                )
-            } catch (t: Throwable) {
-                lastError = t
-                try { surface?.release() } catch (_: Exception) {}
-                try { codec?.release() } catch (_: Exception) {}
-            }
-        }
-
-        // 2. Try every concrete AVC encoder in MediaCodecList (hardware first, then software fallback).
-        for (info in candidates) {
-            val (alignedW, alignedH) = alignSizeForCodec(info, baseW, baseH)
-            for (tier in listOf(tiers[2], tiers[3])) {
+        for ((tryW, tryH) in dimAttempts) {
+            val tryBitrate = if (tryW < baseW) (safeBitrate * 6 / 10).coerceAtLeast(2_500_000) else safeBitrate
+            for (tier in tiers) {
                 var codec: MediaCodec? = null
                 var surface: Surface? = null
                 try {
-                    codec = MediaCodec.createByCodecName(info.name)
-                    val fmt = buildFormat(alignedW, alignedH, safeFps, safeBitrate, tier)
+                    codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                    val (alignedW, alignedH) = alignSizeForCodec(codec.codecInfo, tryW, tryH)
+                    val fmt = buildFormat(
+                        w = alignedW,
+                        h = alignedH,
+                        fps = safeFps,
+                        bitrateBps = tryBitrate,
+                        iFrameIntervalSec = safeIFrame,
+                        preferHighProfile = preferHighProfile,
+                        tier = tier,
+                    )
                     codec.setCallback(callback, callbackHandler)
                     codec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
                     surface = codec.createInputSurface()
@@ -104,12 +99,51 @@ object VideoCodecHelper {
                         inputSurface = surface,
                         width = alignedW,
                         height = alignedH,
-                        codecName = "${info.name} (${tier.label})",
+                        codecName = "${codec.name} (${tier.label})",
                     )
                 } catch (t: Throwable) {
                     lastError = t
                     try { surface?.release() } catch (_: Exception) {}
                     try { codec?.release() } catch (_: Exception) {}
+                }
+            }
+        }
+
+        // 2. Try every concrete AVC encoder in MediaCodecList (hardware first, then software fallback).
+        for ((tryW, tryH) in dimAttempts) {
+            val tryBitrate = if (tryW < baseW) (safeBitrate * 6 / 10).coerceAtLeast(2_500_000) else safeBitrate
+            for (info in candidates) {
+                val (alignedW, alignedH) = alignSizeForCodec(info, tryW, tryH)
+                for (tier in listOf(tiers[2], tiers[3])) {
+                    var codec: MediaCodec? = null
+                    var surface: Surface? = null
+                    try {
+                        codec = MediaCodec.createByCodecName(info.name)
+                        val fmt = buildFormat(
+                            w = alignedW,
+                            h = alignedH,
+                            fps = safeFps,
+                            bitrateBps = tryBitrate,
+                            iFrameIntervalSec = safeIFrame,
+                            preferHighProfile = false,
+                            tier = tier,
+                        )
+                        codec.setCallback(callback, callbackHandler)
+                        codec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                        surface = codec.createInputSurface()
+                        codec.start()
+                        return ConfiguredEncoder(
+                            codec = codec,
+                            inputSurface = surface,
+                            width = alignedW,
+                            height = alignedH,
+                            codecName = "${info.name} (${tier.label})",
+                        )
+                    } catch (t: Throwable) {
+                        lastError = t
+                        try { surface?.release() } catch (_: Exception) {}
+                        try { codec?.release() } catch (_: Exception) {}
+                    }
                 }
             }
         }
@@ -160,13 +194,21 @@ object VideoCodecHelper {
         h: Int,
         fps: Int,
         bitrateBps: Int,
+        iFrameIntervalSec: Int,
+        preferHighProfile: Boolean,
         tier: FormatTier,
     ): MediaFormat {
         return MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
             setInteger(MediaFormat.KEY_BIT_RATE, bitrateBps)
             setInteger(MediaFormat.KEY_FRAME_RATE, fps)
-            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, iFrameIntervalSec)
+            if (preferHighProfile && tier.includeHighProfile) {
+                // H.264 High Profile uses 8x8 DCT + CABAC, keeping small UI text and screen edges
+                // significantly sharper than Baseline/Main at the same hardware encoder cost.
+                setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileHigh)
+                setInteger(MediaFormat.KEY_LEVEL, MediaCodecInfo.CodecProfileLevel.AVCLevel41)
+            }
             if (tier.includeVbr) {
                 setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
             }

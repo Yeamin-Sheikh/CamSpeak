@@ -7,6 +7,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod adb;
+mod audio_aec;
 mod audio_out;
 mod autostart;
 mod decoder;
@@ -263,6 +264,7 @@ fn main() {
     // Clean teardown: blank virtual camera to standby and release WASAPI + FrameServer handles.
     vcam.shutdown();
     audio.shutdown();
+    state.speaker_loopback.shutdown();
     drop(instance_guard);
     drop(rt);
 }

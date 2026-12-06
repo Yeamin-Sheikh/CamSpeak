@@ -1,0 +1,338 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CamSpeak Screen</title>
+  <link rel="icon" type="image/svg+xml" href="/logo.svg">
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0a0d10;
+      --surface: rgba(16, 21, 27, 0.86);
+      --border: rgba(255, 255, 255, 0.12);
+      --ink: #eef2f6;
+      --muted: #9aa7b4;
+      --accent: #10b981;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+      user-select: none;
+    }
+    .stage {
+      position: relative;
+      width: 100vw;
+      height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: var(--bg);
+    }
+    canvas {
+      max-width: 100%;
+      max-height: 100%;
+      width: auto;
+      height: auto;
+      display: block;
+      image-rendering: auto;
+    }
+    .standby {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      text-align: center;
+      padding: 24px;
+      background: var(--bg);
+    }
+    .standby[hidden] { display: none; }
+    .standby-title {
+      margin: 0;
+      font-size: 16px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+    }
+    .standby-sub {
+      margin: 0;
+      max-width: 420px;
+      font-size: 13px;
+      color: var(--muted);
+      line-height: 1.45;
+    }
+    /* Auto-hiding HUD fades completely away after 1.8s so shared meeting windows stay 100% clean. */
+    .hud {
+      position: absolute;
+      top: 12px;
+      right: 12px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 10px;
+      border-radius: 8px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      backdrop-filter: blur(8px);
+      font-size: 12px;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 180ms ease;
+    }
+    body.hud-visible .hud {
+      opacity: 1;
+      pointer-events: auto;
+    }
+    .hud-meta {
+      font-family: "JetBrains Mono", ui-monospace, monospace;
+      font-size: 11px;
+      color: var(--muted);
+    }
+    .hud-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--accent);
+    }
+    .hud-btn {
+      appearance: none;
+      border: 1px solid var(--border);
+      background: rgba(255, 255, 255, 0.06);
+      color: var(--ink);
+      border-radius: 5px;
+      padding: 4px 8px;
+      font-size: 11px;
+      cursor: pointer;
+    }
+    .hud-btn:hover {
+      background: rgba(255, 255, 255, 0.14);
+    }
+  </style>
+</head>
+<body>
+  <div class="stage" id="stage">
+    <canvas id="viewer-canvas" width="1920" height="1080"></canvas>
+    <div class="standby" id="standby">
+      <img src="/logo.svg" alt="" width="44" height="44">
+      <p class="standby-title" id="standby-title">Waiting for full-quality stream</p>
+      <p class="standby-sub" id="standby-sub">Start Camera or Screen Share on CamSpeak Android. Share this CamSpeak Screen window in Google Meet, Zoom, or Discord for full 1080p text clarity.</p>
+    </div>
+    <div class="hud" id="hud">
+      <span class="hud-dot" aria-hidden="true"></span>
+      <span class="hud-meta" id="hud-meta">1080p GPU</span>
+      <button type="button" class="hud-btn" id="btn-full">Fullscreen</button>
+    </div>
+  </div>
+  <script>
+    (() => {
+      const canvas = document.getElementById("viewer-canvas");
+      const ctx = canvas.getContext("2d", { alpha: false });
+      const standby = document.getElementById("standby");
+      const standbyTitle = document.getElementById("standby-title");
+      const hudMeta = document.getElementById("hud-meta");
+      const btnFull = document.getElementById("btn-full");
+
+      let hudTimer = null;
+      function showHud() {
+        document.body.classList.add("hud-visible");
+        clearTimeout(hudTimer);
+        hudTimer = setTimeout(() => document.body.classList.remove("hud-visible"), 1800);
+      }
+      window.addEventListener("pointermove", showHud, { passive: true });
+      window.addEventListener("keydown", (e) => {
+        if (e.key === "F11") {
+          e.preventDefault();
+          toggleFullscreen();
+        }
+      });
+      function toggleFullscreen() {
+        if (!document.fullscreenElement) {
+          document.documentElement.requestFullscreen?.().catch(() => {});
+        } else {
+          document.exitFullscreen?.().catch(() => {});
+        }
+      }
+      btnFull.addEventListener("click", toggleFullscreen);
+      canvas.addEventListener("dblclick", toggleFullscreen);
+
+      let useWebCodecs = typeof VideoDecoder === "function" && typeof EncodedVideoChunk === "function";
+      let decoder = null;
+      let decoderCodec = "";
+      let waitingKey = true;
+      let latestRot = 0;
+      let latestMirror = false;
+      let latestW = 0;
+      let latestH = 0;
+      let jpegPending = false;
+      let activeWs = null;
+
+      function extractAvcCodecString(annexB) {
+        const limit = Math.min(annexB.length - 7, 512);
+        for (let i = 0; i < limit; i++) {
+          if (annexB[i] === 0 && annexB[i + 1] === 0) {
+            let nalStart = -1;
+            if (annexB[i + 2] === 1) nalStart = i + 3;
+            else if (annexB[i + 2] === 0 && annexB[i + 3] === 1) nalStart = i + 4;
+            if (nalStart > 0 && nalStart + 3 < annexB.length && (annexB[nalStart] & 0x1f) === 7) {
+              const p = annexB[nalStart + 1].toString(16).padStart(2, "0");
+              const c = annexB[nalStart + 2].toString(16).padStart(2, "0");
+              const l = annexB[nalStart + 3].toString(16).padStart(2, "0");
+              return `avc1.${p}${c}${l}`;
+            }
+          }
+        }
+        return "avc1.640029";
+      }
+
+      function paintVideoFrame(frame) {
+        const srcW = frame.displayWidth || frame.codedWidth;
+        const srcH = frame.displayHeight || frame.codedHeight;
+        const rot = latestRot % 360;
+        const swap = rot === 90 || rot === 270;
+        const outW = swap ? srcH : srcW;
+        const outH = swap ? srcW : srcH;
+
+        if (canvas.width !== outW || canvas.height !== outH) {
+          canvas.width = outW;
+          canvas.height = outH;
+        }
+        ctx.save();
+        ctx.translate(outW / 2, outH / 2);
+        if (latestMirror) ctx.scale(-1, 1);
+        if (rot !== 0) ctx.rotate((rot * Math.PI) / 180);
+        ctx.drawImage(frame, -srcW / 2, -srcH / 2, srcW, srcH);
+        ctx.restore();
+        frame.close();
+
+        standby.hidden = true;
+        hudMeta.textContent = `${outW}x${outH} · GPU`;
+      }
+
+      function resetDecoder(codecStr) {
+        try { decoder?.close(); } catch {}
+        decoder = null;
+        decoderCodec = codecStr;
+        waitingKey = true;
+        try {
+          decoder = new VideoDecoder({
+            output: (vf) => paintVideoFrame(vf),
+            error: () => {
+              // Seamless fallback to JPEG if GPU driver rejects WebCodecs H.264.
+              useWebCodecs = false;
+              try { decoder?.close(); } catch {}
+              decoder = null;
+              try { activeWs?.close(); } catch {}
+            },
+          });
+          decoder.configure({
+            codec: codecStr,
+            optimizeForLatency: true,
+            hardwareAcceleration: "prefer-hardware",
+          });
+        } catch {
+          useWebCodecs = false;
+          decoder = null;
+          try { activeWs?.close(); } catch {}
+        }
+      }
+
+      function handleH264Packet(buf) {
+        if (buf.byteLength <= 16) return;
+        const dv = new DataView(buf);
+        if (dv.getUint8(0) !== 0x01) return;
+        const flags = dv.getUint8(1);
+        const isKey = (flags & 1) !== 0;
+        latestMirror = (flags & 2) !== 0;
+        const w = dv.getUint16(2, true);
+        const h = dv.getUint16(4, true);
+        latestRot = dv.getUint16(6, true);
+        const ptsUs = Number(dv.getBigUint64(8, true));
+        const nal = new Uint8Array(buf, 16);
+
+        if (isKey) {
+          const codec = extractAvcCodecString(nal);
+          if (!decoder || decoder.state !== "configured" || codec !== decoderCodec || w !== latestW || h !== latestH) {
+            latestW = w;
+            latestH = h;
+            resetDecoder(codec);
+          }
+          waitingKey = false;
+        }
+        if (waitingKey || !decoder || decoder.state !== "configured") return;
+        // Drop non-keyframe if decoder queue falls behind so latency stays minimal.
+        if (!isKey && decoder.decodeQueueSize > 3) return;
+        try {
+          decoder.decode(new EncodedVideoChunk({
+            type: isKey ? "key" : "delta",
+            timestamp: ptsUs,
+            data: nal,
+          }));
+        } catch {
+          waitingKey = true;
+        }
+      }
+
+      function handleJpegBlob(blob) {
+        if (jpegPending) return;
+        jpegPending = true;
+        createImageBitmap(blob)
+          .then((bmp) => {
+            if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
+              canvas.width = bmp.width;
+              canvas.height = bmp.height;
+            }
+            ctx.drawImage(bmp, 0, 0);
+            bmp.close();
+            standby.hidden = true;
+            hudMeta.textContent = `${canvas.width}x${canvas.height}`;
+          })
+          .catch(() => {})
+          .finally(() => { jpegPending = false; });
+      }
+
+      function connect() {
+        const proto = location.protocol === "https:" ? "wss:" : "ws:";
+        const mode = useWebCodecs ? "h264" : "jpeg";
+        const ws = new WebSocket(`${proto}//${location.host}/ws?video=${mode}`);
+        activeWs = ws;
+        ws.binaryType = useWebCodecs ? "arraybuffer" : "blob";
+
+        ws.onmessage = (ev) => {
+          if (typeof ev.data === "string") {
+            try {
+              const msg = JSON.parse(ev.data);
+              if (msg.type === "telemetry") {
+                const st = msg.telemetry?.state;
+                const paused = msg.telemetry?.video_paused;
+                if (st !== "streaming") {
+                  standby.hidden = false;
+                  standbyTitle.textContent = "Waiting for phone stream";
+                } else if (paused) {
+                  standby.hidden = false;
+                  standbyTitle.textContent = "Stream paused";
+                }
+              }
+            } catch {}
+          } else if (useWebCodecs && ev.data instanceof ArrayBuffer) {
+            handleH264Packet(ev.data);
+          } else if (ev.data instanceof Blob) {
+            handleJpegBlob(ev.data);
+          }
+        };
+        ws.onclose = () => setTimeout(connect, 900);
+        ws.onerror = () => { try { ws.close(); } catch {} };
+      }
+
+      connect();
+    })();
+  </script>
+</body>
+</html>

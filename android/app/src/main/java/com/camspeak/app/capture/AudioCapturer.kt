@@ -4,15 +4,20 @@ import android.annotation.SuppressLint
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
-import android.media.audiofx.AcousticEchoCanceler
-import android.media.audiofx.NoiseSuppressor
 import com.camspeak.app.nativebridge.CamSpeakNative
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.sqrt
 
 /**
- * Low-latency 48 kHz mono 16-bit PCM microphone capturer with optional hardware AEC & NS.
- * Delivers 20 ms chunks (960 frames = 1920 bytes) straight into the Rust encrypted audio queue.
+ * Low-latency 48 kHz mono 16-bit PCM microphone capturer delivering clean, linear 20 ms chunks
+ * (960 frames = 1920 bytes) straight into the Rust encrypted audio queue.
+ *
+ * Why phone-side AcousticEchoCanceler and NoiseSuppressor are intentionally omitted:
+ * - Android's built-in AEC only cancels the phone's own speaker and has zero visibility into
+ *   Windows PC speaker playback.
+ * - Aggressive OEM phone AGC/NS warps speaker bleed nonlinearly before it reaches the PC,
+ *   which degrades PC-side WebRTC AEC3 convergence. Using `VOICE_RECOGNITION` (clean linear mic
+ *   gain) lets CamSpeak PC's WASAPI Loopback + WebRTC AEC3 + NS remove speaker echo cleanly.
  */
 class AudioCapturer(
     private val onLevel: (Float) -> Unit,
@@ -94,22 +99,6 @@ class AudioCapturer(
                     continue
                 }
 
-                // Attach platform echo canceler & noise suppressor when supported by the phone's audio HAL.
-                val aec = try {
-                    if (AcousticEchoCanceler.isAvailable()) {
-                        AcousticEchoCanceler.create(recorder.audioSessionId)?.apply { enabled = true }
-                    } else null
-                } catch (_: Exception) {
-                    null
-                }
-                val ns = try {
-                    if (NoiseSuppressor.isAvailable()) {
-                        NoiseSuppressor.create(recorder.audioSessionId)?.apply { enabled = true }
-                    } else null
-                } catch (_: Exception) {
-                    null
-                }
-
                 try {
                     recorder.startRecording()
                     while (running.get() && !muted.get()) {
@@ -152,14 +141,6 @@ class AudioCapturer(
                     }
                 } finally {
                     try {
-                        aec?.release()
-                    } catch (_: Exception) {
-                    }
-                    try {
-                        ns?.release()
-                    } catch (_: Exception) {
-                    }
-                    try {
                         recorder.stop()
                     } catch (_: Exception) {
                     }
@@ -183,9 +164,12 @@ class AudioCapturer(
         encoding: Int,
         bufSize: Int,
     ): AudioRecord? {
+        // Prefer VOICE_RECOGNITION (linear gain, no nonlinear OEM AGC/speaker-AEC distortion)
+        // so PC-side WebRTC AEC3 can model and cancel desktop speaker bleed accurately.
         for (source in listOf(
-            MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+            MediaRecorder.AudioSource.VOICE_RECOGNITION,
             MediaRecorder.AudioSource.MIC,
+            MediaRecorder.AudioSource.VOICE_COMMUNICATION,
         )) {
             try {
                 val ar = AudioRecord(source, sampleRate, channelConfig, encoding, bufSize)

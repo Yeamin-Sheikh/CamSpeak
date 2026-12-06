@@ -9,9 +9,11 @@
 //!   (IEEE float32 or PCM16, any channel layout, any sample rate).
 //! - Discord, Zoom, OBS, Chrome, and Teams capture `CABLE Output` as a rock-solid hardware mic.
 
+use crate::audio_aec::AecProcessor;
 use crate::state::AppState;
 use camspeak_core::audio::DEFAULT_AUDIO_SAMPLE_RATE;
 use camspeak_core::error::CamSpeakError;
+use camspeak_core::stats::ConnectionState;
 use std::ptr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -345,6 +347,8 @@ fn run_wasapi_render_loop(
         }
 
         let mut mono_48k = Vec::with_capacity(2048);
+        let mut aec = AecProcessor::new();
+        let mut aec_was_active = false;
         let mut loop_err: Option<String> = None;
 
         while !stop.load(Ordering::Relaxed) {
@@ -379,6 +383,21 @@ fn run_wasapi_render_loop(
             };
             mono_48k.resize(src_needed, 0.0);
             state.audio_buf.pull_mono_f32(&mut mono_48k);
+
+            // Run WebRTC AEC3 + Noise Suppression only while streaming, unmuted, and AEC is enabled
+            // so idle CPU overhead stays at 0.0%.
+            let is_streaming = state.telemetry.lock().state == ConnectionState::Streaming;
+            let run_aec = is_streaming
+                && !state.audio_buf.is_muted()
+                && state.speaker_loopback.is_enabled();
+            if run_aec {
+                let (rms, peak) = aec.process_in_place(&mut mono_48k, &state.speaker_loopback);
+                state.audio_buf.set_meter_levels(rms, peak);
+                aec_was_active = true;
+            } else if aec_was_active {
+                aec.reset_fifos();
+                aec_was_active = false;
+            }
 
             let dst_ptr = match render.GetBuffer(frames_avail as u32) {
                 Ok(p) => p,

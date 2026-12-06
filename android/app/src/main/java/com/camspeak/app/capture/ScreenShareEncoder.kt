@@ -55,10 +55,10 @@ class ScreenShareEncoder(
     private var camDevice: CameraDevice? = null
     private var camSession: CameraCaptureSession? = null
 
-    private var outWidth = 1280
-    private var outHeight = 720
+    private var outWidth = 1920
+    private var outHeight = 1080
     private val outFps = 30
-    private val outBitrateKbps = 5500
+    private val outBitrateKbps = 10000
 
     private var activeCamInfo: CameraInfoItem? = null
     private var facecamEnabled: Boolean = true
@@ -93,6 +93,10 @@ class ScreenShareEncoder(
     }
 
     fun isRunning(): Boolean = running.get()
+
+    fun outputWidth(): Int = outWidth
+
+    fun outputHeight(): Int = outHeight
 
     fun setStreamingActive(active: Boolean) {
         streamingActive = active
@@ -192,22 +196,24 @@ class ScreenShareEncoder(
         startThread()
         running.set(true)
         rotationDeg = 0
-        outWidth = 1280
-        outHeight = 720
+        outWidth = 1920
+        outHeight = 1080
         streamingActive = currentlyStreaming
         facecamEnabled = enableFacecam
         activeCamInfo = facecamInfo
         mediaProjection = projection
 
         val (dispW, dispH, dpi) = currentDisplayMetrics()
-        val (vdW, vdH) = computeVirtualDisplaySize(dispW, dispH)
-        currentVdW = vdW
-        currentVdH = vdH
         currentDpi = dpi
 
         try {
+            // Configure MediaCodec first so we know exact negotiated output dimensions (1920x1080
+            // or 1280x720 fallback on older SoCs) before computing 1:1 VirtualDisplay pixels.
             setupMediaCodec()
             val encSurf = encoderSurface ?: throw IllegalStateException("Encoder surface unavailable")
+            val (vdW, vdH) = computeVirtualDisplaySize(dispW, dispH)
+            currentVdW = vdW
+            currentVdH = vdH
 
             // Android 14+ requires registering MediaProjection.Callback BEFORE createVirtualDisplay().
             projection.registerCallback(projectionCallback, bgHandler)
@@ -216,13 +222,14 @@ class ScreenShareEncoder(
             val targetVdW: Int
             val targetVdH: Int
 
-            // Prefer OpenGL ES compositor (aspect-fits screen + live rounded facecam PiP + steady 30fps).
+            // Prefer OpenGL ES compositor (1:1 aspect-fitted screen + live HD facecam PiP + steady 30fps).
             // If GPU/EGL init fails on an exotic driver, fall back to direct VirtualDisplay -> MediaCodec.
+            val (initCamW, initCamH) = pickBestFacecamSize(facecamInfo)
             val glComp = try {
                 GlPipCompositor(encSurf, outWidth, outHeight, outFps).apply {
                     facecamEnabled = enableFacecam
                     pipCorner = corner
-                    start(vdW, vdH, 640, 480)
+                    start(vdW, vdH, initCamW, initCamH)
                 }
             } catch (_: Throwable) {
                 null
@@ -272,11 +279,32 @@ class ScreenShareEncoder(
         }
     }
 
+    /**
+     * Computes exact 1:1 target pixels inside `outWidth x outHeight` so Android SurfaceFlinger
+     * renders UI text once at exact destination pixel resolution and OpenGL blits 1:1 without
+     * blurry double-downscaling.
+     */
     private fun computeVirtualDisplaySize(srcW: Int, srcH: Int): Pair<Int, Int> {
-        val scale = (1280f / maxOf(srcW, srcH).coerceAtLeast(1)).coerceAtMost(1f)
-        val w = ((srcW * scale).toInt() and 0xFFFE).coerceAtLeast(320)
-        val h = ((srcH * scale).toInt() and 0xFFFE).coerceAtLeast(320)
+        val safeSrcW = srcW.coerceAtLeast(320).toFloat()
+        val safeSrcH = srcH.coerceAtLeast(320).toFloat()
+        val scale = minOf(outWidth.toFloat() / safeSrcW, outHeight.toFloat() / safeSrcH, 1f)
+        val w = ((safeSrcW * scale).toInt() and 0xFFFE).coerceIn(240, outWidth)
+        val h = ((safeSrcH * scale).toInt() and 0xFFFE).coerceIn(240, outHeight)
         return Pair(w, h)
+    }
+
+    /**
+     * Picks sharp HD capture resolution (`1280x720` or `1920x1080`) for the corner facecam lens
+     * instead of throttling down to blurry `640x480` VGA.
+     */
+    private fun pickBestFacecamSize(info: CameraInfoItem?): Pair<Int, Int> {
+        if (info == null || info.resolutions.isEmpty()) return Pair(1280, 720)
+        val chosen = info.resolutions.firstOrNull { it.width == 1280 && it.height == 720 }
+            ?: info.resolutions.firstOrNull { it.width == 1920 && it.height == 1080 }
+            ?: info.resolutions.filter { it.width <= 1920 && it.height <= 1080 }
+                .maxByOrNull { it.width * it.height }
+            ?: info.resolutions.first()
+        return Pair(chosen.width, chosen.height)
     }
 
     private fun resizeCaptureIfNeeded(rawW: Int, rawH: Int, dpi: Int) {
@@ -348,9 +376,7 @@ class ScreenShareEncoder(
         } catch (_: Exception) {
             null
         }
-        val pref = info.resolutions.minByOrNull { kotlin.math.abs(it.width - 640) }
-        val camW = pref?.width ?: 640
-        val camH = pref?.height ?: 480
+        val (camW, camH) = pickBestFacecamSize(info)
         comp.updateCameraParams(camW, camH, info.sensorOrientation, info.facing == "front")
 
         try {
@@ -522,6 +548,8 @@ class ScreenShareEncoder(
             bitrateKbps = outBitrateKbps,
             callback = callback,
             callbackHandler = bgHandler,
+            preferHighProfile = true,
+            iFrameIntervalSec = 2,
         )
         outWidth = configured.width
         outHeight = configured.height

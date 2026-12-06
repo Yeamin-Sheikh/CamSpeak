@@ -28,6 +28,7 @@ tao = "0.30"
 wry = "0.47"
 image = { version = "0.25", default-features = false, features = ["png"] }
 ureq = { version = "2.12", features = ["json"] }
+sonora = "0.3"
 windows-core = "0.58"
 windows = { version = "0.58", features = [
     "Win32_Foundation",

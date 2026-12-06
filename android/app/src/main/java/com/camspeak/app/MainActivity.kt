@@ -689,13 +689,15 @@ class MainActivity : ComponentActivity() {
 
     private fun currentCapsJson(): String {
         val isScreen = streamSource != "camera"
+        val scrW = screenShareEncoder?.outputWidth() ?: 1920
+        val scrH = screenShareEncoder?.outputHeight() ?: 1080
         return CapabilityProbe.buildCapabilitiesJson(
             cameras = cameras,
             activeCameraId = activeCameraId,
-            width = if (isScreen) 1280 else activeWidth,
-            height = if (isScreen) 720 else activeHeight,
+            width = if (isScreen) scrW else activeWidth,
+            height = if (isScreen) scrH else activeHeight,
             fps = if (isScreen) 30 else activeFps,
-            bitrateKbps = if (isScreen) 5500 else activeBitrateKbps,
+            bitrateKbps = if (isScreen) 10000 else activeBitrateKbps,
             // Screen share keeps its own independent rotation (default 0°) and mirror (default false)
             // so it never inherits Camera's 90°/mirror state, while still obeying three-dot and PC controls.
             rotationDeg = if (isScreen) screenRotationDeg else rotationDeg,
@@ -2376,7 +2378,7 @@ private fun ScreenShareStatusCard(
                     )
                 }
                 OverlayChip(
-                    text = if (isStreaming) "1280x720 · $bitrateKbps kbps · ${rttMs}ms" else "1280x720 · Ready",
+                    text = if (isStreaming) "1080p · $bitrateKbps kbps · ${rttMs}ms" else "1080p HD · Ready",
                 )
             }
 

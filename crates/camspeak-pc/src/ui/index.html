@@ -52,6 +52,8 @@
             <span class="badge-chip badge-warn" id="badge-paused" hidden>Privacy slate active</span>
           </div>
 
+          <button type="button" class="monitor-popout-btn" id="btn-popout-viewer" title="Open full-quality CamSpeak Screen window for Google Meet, Zoom, or Discord Share Window">Pop-out 1080p</button>
+
           <div class="monitor-phone-label" id="phone-label" hidden></div>
         </div>
 
@@ -60,6 +62,8 @@
             <span class="control-dot" id="mic-dot" aria-hidden="true"></span>
             <span id="mic-btn-label">Mic live</span>
           </button>
+
+          <span class="aec-pill" id="aec-pill" hidden title="Speaker echo cancellation active">AEC</span>
 
           <div class="vu-wrap" aria-label="Microphone input level">
             <div class="vu-segments" id="vu-segments"></div>
@@ -120,7 +124,7 @@
               <button type="button" class="ctx-item" id="btn-focus">Trigger autofocus</button>
               <div class="ctx-sep" role="separator"></div>
               <button type="button" class="ctx-item" id="btn-more-reset">Reset settings</button>
-              <button type="button" class="ctx-item" id="btn-more-updates">Check for updates <span class="ctx-key" id="more-ver">v1.1.2</span></button>
+              <button type="button" class="ctx-item" id="btn-more-updates">Check for updates <span class="ctx-key" id="more-ver">v1.2.0</span></button>
             </div>
           </div>
         </div>
@@ -260,6 +264,11 @@
         <span>Auto-wake phone when Google Meet, Zoom, or OBS opens camera</span>
       </label>
 
+      <label class="check-row" for="cfg-aec">
+        <input type="checkbox" id="cfg-aec">
+        <span>Speaker echo cancellation (removes PC speaker voice bleed via WebRTC AEC3)</span>
+      </label>
+
       <label class="check-row" for="cfg-mirror">
         <input type="checkbox" id="cfg-mirror">
         <span>Mirror local preview horizontally</span>
@@ -269,7 +278,7 @@
 
       <div class="update-box">
         <div>
-          <p class="row-label">Software updates <span class="mono-val" id="app-ver-label">v1.1.2</span></p>
+          <p class="row-label">Software updates <span class="mono-val" id="app-ver-label">v1.2.0</span></p>
           <div class="row-sub" id="update-summary">Verified over HTTPS with SHA-256 from Cloudflare.</div>
         </div>
         <div class="update-actions">

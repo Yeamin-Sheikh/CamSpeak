@@ -72,6 +72,12 @@ pub struct TelemetrySnapshot {
     pub audio_muted: bool,
     pub video_paused: bool,
     pub audio_gain_pct: u32,
+    #[serde(default)]
+    pub aec_active: bool,
+    #[serde(default)]
+    pub aec_suppressing: bool,
+    #[serde(default)]
+    pub aec_device: String,
     pub encrypted: bool,
     pub session_id: String,
     pub host_name: String,
@@ -106,6 +112,9 @@ impl Default for TelemetrySnapshot {
             audio_muted: false,
             video_paused: false,
             audio_gain_pct: 100,
+            aec_active: false,
+            aec_suppressing: false,
+            aec_device: String::new(),
             encrypted: true,
             session_id: String::new(),
             host_name: String::new(),

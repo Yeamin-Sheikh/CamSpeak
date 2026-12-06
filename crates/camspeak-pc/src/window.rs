@@ -32,6 +32,7 @@ const LOGO_PNG_BYTES: &[u8] = include_bytes!("../../../assets/logo/camspeak-512.
 #[derive(Debug, Clone)]
 enum UserEvent {
     ShowWindow,
+    OpenViewer,
     Reconnect,
     TogglePause,
     ToggleMute,
@@ -110,12 +111,27 @@ pub fn run_desktop_window(
     }
 
     let url = format!("http://127.0.0.1:{ui_port}/");
+    let viewer_url = format!("http://127.0.0.1:{ui_port}/viewer");
     let mut web_context = WebContext::new(Some(webview_data_dir()));
     let mut webview: Option<WebView> = if start_minimized {
         None
     } else {
         create_webview(&window, &mut web_context, &url)
     };
+    let mut viewer_window: Option<(Window, WebView)> = None;
+
+    // Bridge Pop-out Screen Viewer button clicks from the HTTP API onto the tao event loop.
+    {
+        let mut viewer_rx = state.open_viewer_tx.subscribe();
+        let viewer_proxy = proxy.clone();
+        rt_handle.spawn(async move {
+            while viewer_rx.recv().await.is_ok() {
+                if viewer_proxy.send_event(UserEvent::OpenViewer).is_err() {
+                    break;
+                }
+            }
+        });
+    }
 
     // Bridge native Win32 tray menu clicks onto tao's event loop cleanly.
     let (action_tx, action_rx) = mpsc::channel::<TrayAction>();
@@ -190,7 +206,7 @@ pub fn run_desktop_window(
     let mut tray: Option<NativeTray> = None;
     let mut tray_action_tx = Some(action_tx);
 
-    event_loop.run(move |event, _, control_flow| {
+    event_loop.run(move |event, event_loop_target, control_flow| {
         *control_flow = ControlFlow::Wait;
         match event {
             Event::NewEvents(StartCause::Init) => {
@@ -203,9 +219,15 @@ pub fn run_desktop_window(
                 }
             }
             Event::WindowEvent {
+                window_id,
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
+                if viewer_window.as_ref().map(|(w, _)| w.id()) == Some(window_id) {
+                    viewer_window = None;
+                    tracing::info!("Closed CamSpeak Screen pop-out viewer.");
+                    return;
+                }
                 if state.config.lock().minimize_to_tray && tray.is_some() {
                     // Drop WebView2 completely when hiding into the System Tray so Chromium child
                     // processes exit and idle memory drops to just the lightweight Rust backend.
@@ -214,15 +236,20 @@ pub fn run_desktop_window(
                     tracing::info!("CamSpeak hidden to System Tray (WebView2 suspended)");
                 } else {
                     stop_watchers.store(true, Ordering::Release);
+                    viewer_window = None;
                     webview = None;
                     tray = None;
                     *control_flow = ControlFlow::Exit;
                 }
             }
             Event::WindowEvent {
+                window_id,
                 event: WindowEvent::Resized(size),
                 ..
             } => {
+                if window_id != window.id() {
+                    return;
+                }
                 if window.is_minimized() || size.width == 0 || size.height == 0 {
                     if webview.is_some() {
                         webview = None;
@@ -240,6 +267,37 @@ pub fn run_desktop_window(
                     webview = create_webview(&window, &mut web_context, &url);
                 }
                 window.set_focus();
+            }
+            Event::UserEvent(UserEvent::OpenViewer) => {
+                if let Some((ref vw, _)) = viewer_window {
+                    vw.set_minimized(false);
+                    vw.set_visible(true);
+                    vw.set_focus();
+                } else {
+                    let mut vb = WindowBuilder::new()
+                        .with_title("CamSpeak Screen")
+                        .with_inner_size(LogicalSize::new(1280.0, 720.0))
+                        .with_min_inner_size(LogicalSize::new(480.0, 270.0))
+                        .with_visible(false);
+                    if let Some(icon) = load_window_icon() {
+                        vb = vb.with_window_icon(Some(icon));
+                    }
+                    if let Ok(vw) = vb.build(event_loop_target) {
+                        if let Some(mon) = vw.current_monitor().or_else(|| vw.primary_monitor()) {
+                            let ms = mon.size();
+                            let mp = mon.position();
+                            let ws = vw.outer_size();
+                            let x = mp.x + ((ms.width as i32 - ws.width as i32) / 2).max(0);
+                            let y = mp.y + ((ms.height as i32 - ws.height as i32) / 2).max(0);
+                            vw.set_outer_position(PhysicalPosition::new(x, y));
+                        }
+                        if let Some(vw_wv) = create_webview(&vw, &mut web_context, &viewer_url) {
+                            vw.set_visible(true);
+                            vw.set_focus();
+                            viewer_window = Some((vw, vw_wv));
+                        }
+                    }
+                }
             }
             Event::UserEvent(UserEvent::Reconnect) => {
                 let st = state.clone();
@@ -301,6 +359,7 @@ pub fn run_desktop_window(
             }
             Event::UserEvent(UserEvent::Quit) => {
                 stop_watchers.store(true, Ordering::Release);
+                viewer_window = None;
                 webview = None;
                 tray = None;
                 *control_flow = ControlFlow::Exit;

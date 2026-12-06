@@ -24,6 +24,8 @@
 
   const btnMuteMic = $("btn-mute-mic");
   const micBtnLabel = $("mic-btn-label");
+  const aecPill = $("aec-pill");
+  const btnPopoutViewer = $("btn-popout-viewer");
   const gainSlider = $("gain-slider");
   const gainVal = $("gain-val");
   const vuSegmentsEl = $("vu-segments");
@@ -76,6 +78,7 @@
   const cfgStartWin = $("cfg-start-win");
   const cfgTrayClose = $("cfg-tray-close");
   const cfgAutoWake = $("cfg-auto-wake");
+  const cfgAec = $("cfg-aec");
   const cfgMirror = $("cfg-mirror");
 
   const appVerLabel = $("app-ver-label");
@@ -106,6 +109,15 @@
   let lastUpdateKey = "";
   let toastTimer = null;
   let previewPending = false;
+  let useWebCodecs = typeof VideoDecoder === "function" && typeof EncodedVideoChunk === "function";
+  let webDecoder = null;
+  let webDecoderCodec = "";
+  let webWaitingKey = true;
+  let webLatestRot = 0;
+  let webLatestMirror = false;
+  let webLatestW = 0;
+  let webLatestH = 0;
+  let activeWs = null;
 
   function showToast(msg) {
     toastEl.textContent = msg;
@@ -229,6 +241,18 @@
     btnMuteMic.setAttribute("aria-pressed", String(tel.audio_muted));
     btnMuteMic.classList.toggle("is-muted", Boolean(tel.audio_muted));
     micBtnLabel.textContent = tel.audio_muted ? "Mic muted" : "Mic live";
+    if (aecPill) {
+      const showAec = streaming && Boolean(cfg.echo_cancellation) && !tel.audio_muted;
+      aecPill.hidden = !showAec;
+      if (showAec) {
+        const suppressing = Boolean(tel.aec_suppressing);
+        aecPill.dataset.suppressing = String(suppressing);
+        aecPill.textContent = tel.aec_active ? (suppressing ? "AEC · Active" : "AEC") : "AEC · Standby";
+        aecPill.title = tel.aec_device
+          ? `Speaker echo cancellation referencing: ${tel.aec_device}`
+          : "Speaker echo cancellation (WebRTC AEC3)";
+      }
+    }
     if (document.activeElement !== gainSlider) {
       gainSlider.value = String(tel.audio_gain_pct);
       gainVal.textContent = `${tel.audio_gain_pct}%`;
@@ -370,6 +394,7 @@
       cfgStartWin.checked = Boolean(cfg.start_with_windows);
       cfgTrayClose.checked = Boolean(cfg.minimize_to_tray);
       cfgAutoWake.checked = Boolean(cfg.auto_wake_on_meeting);
+      if (cfgAec) cfgAec.checked = cfg.echo_cancellation !== false;
       cfgMirror.checked = Boolean(cfg.mirror_preview);
       cfgNoiseGate.value = String(Math.round(cfg.noise_gate_db || 100));
       gateVal.textContent =
@@ -463,6 +488,117 @@
     }
   }
 
+  function extractAvcCodecString(annexB) {
+    const limit = Math.min(annexB.length - 7, 512);
+    for (let i = 0; i < limit; i++) {
+      if (annexB[i] === 0 && annexB[i + 1] === 0) {
+        let nalStart = -1;
+        if (annexB[i + 2] === 1) nalStart = i + 3;
+        else if (annexB[i + 2] === 0 && annexB[i + 3] === 1) nalStart = i + 4;
+        if (nalStart > 0 && nalStart + 3 < annexB.length && (annexB[nalStart] & 0x1f) === 7) {
+          const p = annexB[nalStart + 1].toString(16).padStart(2, "0");
+          const c = annexB[nalStart + 2].toString(16).padStart(2, "0");
+          const l = annexB[nalStart + 3].toString(16).padStart(2, "0");
+          return `avc1.${p}${c}${l}`;
+        }
+      }
+    }
+    return "avc1.640029";
+  }
+
+  function paintWebCodecsFrame(frame) {
+    const srcW = frame.displayWidth || frame.codedWidth;
+    const srcH = frame.displayHeight || frame.codedHeight;
+    const rot = webLatestRot % 360;
+    const swap = rot === 90 || rot === 270;
+    const outW = swap ? srcH : srcW;
+    const outH = swap ? srcW : srcH;
+
+    if (canvas.width !== outW || canvas.height !== outH) {
+      canvas.width = outW;
+      canvas.height = outH;
+    }
+    ctx.save();
+    ctx.translate(outW / 2, outH / 2);
+    if (webLatestMirror) ctx.scale(-1, 1);
+    if (rot !== 0) ctx.rotate((rot * Math.PI) / 180);
+    ctx.drawImage(frame, -srcW / 2, -srcH / 2, srcW, srcH);
+    ctx.restore();
+    frame.close();
+    standbyEl.hidden = true;
+  }
+
+  function resetWebDecoder(codecStr) {
+    try { webDecoder?.close(); } catch {}
+    webDecoder = null;
+    webDecoderCodec = codecStr;
+    webWaitingKey = true;
+    try {
+      webDecoder = new VideoDecoder({
+        output: (vf) => paintWebCodecsFrame(vf),
+        error: () => {
+          // Automatically fall back to bilinear 720p JPEG if GPU WebCodecs fails.
+          useWebCodecs = false;
+          try { webDecoder?.close(); } catch {}
+          webDecoder = null;
+          try { activeWs?.close(); } catch {}
+        },
+      });
+      webDecoder.configure({
+        codec: codecStr,
+        optimizeForLatency: true,
+        hardwareAcceleration: "prefer-hardware",
+      });
+    } catch {
+      useWebCodecs = false;
+      webDecoder = null;
+      try { activeWs?.close(); } catch {}
+    }
+  }
+
+  function renderH264Buffer(buf) {
+    if (buf.byteLength <= 16) return;
+    const dv = new DataView(buf);
+    if (dv.getUint8(0) !== 0x01) return;
+    const flags = dv.getUint8(1);
+    const isKey = (flags & 1) !== 0;
+    webLatestMirror = (flags & 2) !== 0;
+    const w = dv.getUint16(2, true);
+    const h = dv.getUint16(4, true);
+    webLatestRot = dv.getUint16(6, true);
+    const ptsUs = Number(dv.getBigUint64(8, true));
+    const nal = new Uint8Array(buf, 16);
+
+    if (isKey) {
+      const codec = extractAvcCodecString(nal);
+      if (
+        !webDecoder ||
+        webDecoder.state !== "configured" ||
+        codec !== webDecoderCodec ||
+        w !== webLatestW ||
+        h !== webLatestH
+      ) {
+        webLatestW = w;
+        webLatestH = h;
+        resetWebDecoder(codec);
+      }
+      webWaitingKey = false;
+    }
+    if (webWaitingKey || !webDecoder || webDecoder.state !== "configured") return;
+    if (!isKey && webDecoder.decodeQueueSize > 3) return;
+    try {
+      webDecoder.decode(
+        new EncodedVideoChunk({
+          type: isKey ? "key" : "delta",
+          timestamp: ptsUs,
+          data: nal,
+        })
+      );
+    } catch {
+      webWaitingKey = true;
+    }
+  }
+
   function renderPreviewBlob(blob) {
     if (previewPending) return;
     previewPending = true;
@@ -484,8 +620,10 @@
 
   function connectWs() {
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
-    const ws = new WebSocket(`${proto}//${location.host}/ws`);
-    ws.binaryType = "blob";
+    const mode = useWebCodecs ? "h264" : "jpeg";
+    const ws = new WebSocket(`${proto}//${location.host}/ws?video=${mode}`);
+    activeWs = ws;
+    ws.binaryType = useWebCodecs ? "arraybuffer" : "blob";
 
     ws.onmessage = (ev) => {
       if (typeof ev.data === "string") {
@@ -493,6 +631,8 @@
           const msg = JSON.parse(ev.data);
           if (msg.type === "telemetry") renderTelemetry(msg);
         } catch {}
+      } else if (useWebCodecs && ev.data instanceof ArrayBuffer) {
+        renderH264Buffer(ev.data);
       } else if (ev.data instanceof Blob) {
         renderPreviewBlob(ev.data);
       }
@@ -520,6 +660,12 @@
       camMoreMenu.style.top = "auto";
     }
   });
+
+  if (btnPopoutViewer) {
+    btnPopoutViewer.addEventListener("click", () => {
+      postAction({ action: "open_viewer" }, true);
+    });
+  }
 
   btnMuteMic.addEventListener("click", () => {
     const next = btnMuteMic.getAttribute("aria-pressed") !== "true";
@@ -703,6 +849,12 @@
   cfgAutoWake.addEventListener("change", () => {
     postAction({ action: "set_auto_wake_on_meeting", enabled: cfgAutoWake.checked }, true);
   });
+
+  if (cfgAec) {
+    cfgAec.addEventListener("change", () => {
+      postAction({ action: "set_echo_cancellation", enabled: cfgAec.checked });
+    });
+  }
 
   cfgMirror.addEventListener("change", () => {
     canvas.classList.toggle("mirrored", cfgMirror.checked);

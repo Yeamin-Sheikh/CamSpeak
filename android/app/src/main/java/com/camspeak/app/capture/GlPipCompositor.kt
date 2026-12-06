@@ -339,48 +339,81 @@ class GlPipCompositor(
         GLES20.glClearColor(0.055f, 0.071f, 0.086f, 1.0f)
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
 
-        // 1. Aspect-fit phone screen cleanly onto the 1280x720 output frame (zero stretching).
+        // 1. Aspect-fit phone screen cleanly onto the 1080p output frame with 1:1 texel parity.
+        val outAspect = outWidth.toFloat() / outHeight.toFloat()
+        val srcAspect = screenSrcWidth.toFloat() / screenSrcHeight.toFloat().coerceAtLeast(1f)
+        val isPortraitScreen = screenSrcHeight > screenSrcWidth
+        val screenSx: Float
+        val screenSy: Float
+        if (srcAspect > outAspect) {
+            screenSx = 1f
+            screenSy = outAspect / srcAspect
+        } else {
+            screenSx = srcAspect / outAspect
+            screenSy = 1f
+        }
         if (hasScreenFrame.get()) {
-            val outAspect = outWidth.toFloat() / outHeight.toFloat()
-            val srcAspect = screenSrcWidth.toFloat() / screenSrcHeight.toFloat().coerceAtLeast(1f)
-            val sx: Float
-            val sy: Float
-            if (srcAspect > outAspect) {
-                sx = 1f
-                sy = outAspect / srcAspect
-            } else {
-                sx = srcAspect / outAspect
-                sy = 1f
-            }
             Matrix.setIdentityM(mvpMatrix, 0)
-            Matrix.scaleM(mvpMatrix, 0, sx, sy, 1f)
+            Matrix.scaleM(mvpMatrix, 0, screenSx, screenSy, 1f)
             drawQuad(screenProgram, screenTexId, mvpMatrix, screenStMatrix, isPip = false)
         }
 
-        // 2. Composite rounded-corner facecam overlay in the selected corner when active.
+        // 2. Composite crisp HD rounded-corner facecam overlay when active.
+        // For portrait phone screen share, place the large HD facecam cleanly inside the open
+        // dark matte space beside the phone screen so zero phone UI buttons or text are covered.
+        // For landscape screen share, float a sleek rounded corner PiP card cleanly over the corner.
         if (facecamEnabled && hasCamFrame.get()) {
             GLES20.glEnable(GLES20.GL_BLEND)
             GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA)
 
-            // Crisp 4:5 portrait PiP card (~22% of canvas width, ~44% of canvas height, generous margin).
-            val pipHFrac = 0.42f
-            val pipAspect = 0.78f // 4:5 flattering facecam framing
-            val outAspect = outWidth.toFloat() / outHeight.toFloat()
-            val pipWFrac = (pipHFrac * pipAspect) / outAspect
+            val pipAspect = 0.78f // 4:5 flattering portrait facecam framing
+            val pipHFrac: Float
+            val pipWFrac: Float
+            val centerX: Float
+            val centerY: Float
 
-            val marginX = 0.032f
-            val marginY = 0.052f
-
-            val left = when (pipCorner) {
-                PipCorner.BOTTOM_LEFT, PipCorner.TOP_LEFT -> -1f + marginX * 2f
-                PipCorner.BOTTOM_RIGHT, PipCorner.TOP_RIGHT -> 1f - marginX * 2f - pipWFrac * 2f
+            if (isPortraitScreen && screenSx < 0.62f) {
+                // Spacious side matte available on both left (-1..-screenSx) and right (screenSx..1).
+                val sideSpanNdc = 1f - screenSx
+                val maxWFrac = (sideSpanNdc * 0.42f).coerceIn(0.10f, 0.24f)
+                val idealHFrac = 0.50f
+                val idealWFrac = (idealHFrac * pipAspect) / outAspect
+                if (idealWFrac <= maxWFrac) {
+                    pipWFrac = idealWFrac
+                    pipHFrac = idealHFrac
+                } else {
+                    pipWFrac = maxWFrac
+                    pipHFrac = (pipWFrac * outAspect) / pipAspect
+                }
+                val isLeft = pipCorner == PipCorner.BOTTOM_LEFT || pipCorner == PipCorner.TOP_LEFT
+                val isTop = pipCorner == PipCorner.TOP_LEFT || pipCorner == PipCorner.TOP_RIGHT
+                centerX = if (isLeft) {
+                    -screenSx - sideSpanNdc * 0.5f
+                } else {
+                    screenSx + sideSpanNdc * 0.5f
+                }
+                val marginY = 0.08f
+                centerY = if (isTop) {
+                    1f - marginY - pipHFrac
+                } else {
+                    -1f + marginY + pipHFrac
+                }
+            } else {
+                pipHFrac = 0.38f
+                pipWFrac = (pipHFrac * pipAspect) / outAspect
+                val marginX = 0.028f
+                val marginY = 0.048f
+                val left = when (pipCorner) {
+                    PipCorner.BOTTOM_LEFT, PipCorner.TOP_LEFT -> -1f + marginX * 2f
+                    PipCorner.BOTTOM_RIGHT, PipCorner.TOP_RIGHT -> 1f - marginX * 2f - pipWFrac * 2f
+                }
+                val bottom = when (pipCorner) {
+                    PipCorner.BOTTOM_LEFT, PipCorner.BOTTOM_RIGHT -> -1f + marginY * 2f
+                    PipCorner.TOP_LEFT, PipCorner.TOP_RIGHT -> 1f - marginY * 2f - pipHFrac * 2f
+                }
+                centerX = left + pipWFrac
+                centerY = bottom + pipHFrac
             }
-            val bottom = when (pipCorner) {
-                PipCorner.BOTTOM_LEFT, PipCorner.BOTTOM_RIGHT -> -1f + marginY * 2f
-                PipCorner.TOP_LEFT, PipCorner.TOP_RIGHT -> 1f - marginY * 2f - pipHFrac * 2f
-            }
-            val centerX = left + pipWFrac
-            val centerY = bottom + pipHFrac
 
             Matrix.setIdentityM(mvpMatrix, 0)
             Matrix.translateM(mvpMatrix, 0, centerX, centerY, 0f)

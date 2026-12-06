@@ -13,7 +13,7 @@ use crate::vcam_host::VcamHost;
 use axum::{
     Json, Router,
     extract::{
-        State,
+        Query, State,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
     http::{HeaderValue, StatusCode, header},
@@ -29,6 +29,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const UI_HTML: &str = include_str!("ui/index.html");
+const VIEWER_HTML: &str = include_str!("ui/viewer.html");
 const UI_CSS: &str = include_str!("ui/style.css");
 const UI_JS: &str = include_str!("ui/app.js");
 const LOGO_MARK_SVG: &str = include_str!("../../../assets/logo/camspeak-mark.svg");
@@ -47,6 +48,7 @@ pub async fn start_ui_server(state: Arc<AppState>, vcam: Arc<VcamHost>) -> Resul
 
     let app = Router::new()
         .route("/", get(serve_index))
+        .route("/viewer", get(serve_viewer))
         .route("/style.css", get(serve_css))
         .route("/app.js", get(serve_js))
         .route("/logo.svg", get(serve_logo))
@@ -80,6 +82,10 @@ pub async fn start_ui_server(state: Arc<AppState>, vcam: Arc<VcamHost>) -> Resul
 
 async fn serve_index() -> Html<&'static str> {
     Html(UI_HTML)
+}
+
+async fn serve_viewer() -> Html<&'static str> {
+    Html(VIEWER_HTML)
 }
 
 async fn serve_css() -> Response {
@@ -188,6 +194,7 @@ enum UiAction {
     SetAudioMuted { muted: bool },
     SetAudioGain { pct: u32 },
     SetNoiseGate { neg_db: f32 },
+    SetEchoCancellation { enabled: bool },
     SetMirrorPreview { mirrored: bool },
     SetTheme { theme: String },
     SetAudioOutput { device: String },
@@ -201,6 +208,7 @@ enum UiAction {
     CheckUpdates,
     InstallUpdate,
     OpenDownloadPage,
+    OpenViewer,
     InstallDrivers,
     UninstallDrivers,
     RefreshDrivers,
@@ -350,6 +358,20 @@ async fn handle_action(
             ctx.state.save_config();
             (true, "Noise gate updated.".to_string())
         }
+        UiAction::SetEchoCancellation { enabled } => {
+            ctx.state.config.lock().echo_cancellation = enabled;
+            ctx.state.speaker_loopback.set_enabled(enabled);
+            ctx.state.save_config();
+            (
+                true,
+                if enabled {
+                    "Speaker echo cancellation enabled (WebRTC AEC3)."
+                } else {
+                    "Speaker echo cancellation disabled."
+                }
+                .to_string(),
+            )
+        }
         UiAction::SetMirrorPreview { mirrored } => {
             ctx.state.config.lock().mirror_preview = mirrored;
             ctx.state.save_config();
@@ -470,6 +492,10 @@ async fn handle_action(
                 }
             }
         }
+        UiAction::OpenViewer => {
+            let _ = ctx.state.open_viewer_tx.send(());
+            (true, "Opened full-quality CamSpeak Screen window.".to_string())
+        }
         UiAction::InstallDrivers => {
             let port = ctx.state.config.lock().stream_port;
             match run_driver_install(port, false) {
@@ -547,6 +573,7 @@ async fn handle_action(
             ctx.state.audio_buf.set_muted(false);
             ctx.state.audio_buf.set_gain_pct(100);
             ctx.state.audio_buf.set_noise_gate_db(100.0);
+            ctx.state.speaker_loopback.set_enabled(true);
             let _ = set_start_with_windows(true);
             let _ = ctx.state.audio_reload_tx.send(());
 
@@ -588,39 +615,87 @@ async fn handle_action(
     (code, Json(serde_json::json!({ "ok": reply.0, "message": reply.1 })))
 }
 
-async fn ws_upgrade(ws: WebSocketUpgrade, State(ctx): State<UiCtx>) -> Response {
-    ws.on_upgrade(move |socket| handle_ws(socket, ctx))
+#[derive(Debug, Deserialize, Default)]
+struct WsQuery {
+    video: Option<String>,
 }
 
-async fn handle_ws(socket: WebSocket, ctx: UiCtx) {
+async fn ws_upgrade(
+    ws: WebSocketUpgrade,
+    Query(q): Query<WsQuery>,
+    State(ctx): State<UiCtx>,
+) -> Response {
+    let want_h264 = q.video.as_deref() == Some("h264");
+    ws.on_upgrade(move |socket| handle_ws(socket, ctx, want_h264))
+}
+
+async fn handle_ws(socket: WebSocket, ctx: UiCtx, want_h264: bool) {
     let (mut tx, mut rx) = socket.split();
-    let mut preview_rx = ctx.state.preview_tx.subscribe();
     let mut tick = tokio::time::interval(Duration::from_millis(120));
 
+    if want_h264 {
+        let mut h264_rx = ctx.state.h264_preview_tx.subscribe();
+        // Immediately seed newly connected WebCodecs viewer with the latest cached IDR keyframe
+        // and request a fresh sync frame from Android for instant <50ms startup.
+        let cached_key = ctx.state.latest_h264_keyframe.lock().clone();
+        if let Some(pkt) = cached_key {
+            if tx.send(Message::Binary((*pkt).clone())).await.is_err() {
+                return;
+            }
+        }
+        let _ = ctx.state.send_control(ControlCommand::RequestKeyframe);
+
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {
+                    let payload = build_telemetry_json(&ctx);
+                    if tx.send(Message::Text(payload)).await.is_err() {
+                        break;
+                    }
+                }
+                res = h264_rx.recv() => {
+                    match res {
+                        Ok(frame) => {
+                            if tx.send(Message::Binary((*frame.packet).clone())).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            let _ = ctx.state.send_control(ControlCommand::RequestKeyframe);
+                        }
+                        Err(_) => break,
+                    }
+                }
+                incoming = rx.next() => {
+                    match incoming {
+                        Some(Ok(Message::Close(_))) | None => break,
+                        Some(Ok(_)) => {}
+                        Some(Err(_)) => break,
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    let mut preview_rx = ctx.state.preview_tx.subscribe();
     loop {
         tokio::select! {
             _ = tick.tick() => {
-                let snap = ctx.state.snapshot();
-                let vcam_clients = ctx.vcam.active_clients();
-                let outputs = ctx.state.audio_outputs.lock().clone();
-                let cfg = ctx.state.config.lock().clone();
-                let update = ctx.state.update_status.lock().clone();
-                let payload = serde_json::json!({
-                    "type": "telemetry",
-                    "app_version": current_version(),
-                    "telemetry": snap,
-                    "config": cfg,
-                    "audio_outputs": outputs,
-                    "vcam_clients": vcam_clients,
-                    "update": update,
-                });
-                if tx.send(Message::Text(payload.to_string())).await.is_err() {
+                let payload = build_telemetry_json(&ctx);
+                if tx.send(Message::Text(payload)).await.is_err() {
                     break;
                 }
             }
-            Ok(frame) = preview_rx.recv() => {
-                if tx.send(Message::Binary((*frame.jpeg_bytes).clone())).await.is_err() {
-                    break;
+            res = preview_rx.recv() => {
+                match res {
+                    Ok(frame) => {
+                        if tx.send(Message::Binary((*frame.jpeg_bytes).clone())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(_) => break,
                 }
             }
             incoming = rx.next() => {
@@ -632,4 +707,22 @@ async fn handle_ws(socket: WebSocket, ctx: UiCtx) {
             }
         }
     }
+}
+
+fn build_telemetry_json(ctx: &UiCtx) -> String {
+    let snap = ctx.state.snapshot();
+    let vcam_clients = ctx.vcam.active_clients();
+    let outputs = ctx.state.audio_outputs.lock().clone();
+    let cfg = ctx.state.config.lock().clone();
+    let update = ctx.state.update_status.lock().clone();
+    serde_json::json!({
+        "type": "telemetry",
+        "app_version": current_version(),
+        "telemetry": snap,
+        "config": cfg,
+        "audio_outputs": outputs,
+        "vcam_clients": vcam_clients,
+        "update": update,
+    })
+    .to_string()
 }

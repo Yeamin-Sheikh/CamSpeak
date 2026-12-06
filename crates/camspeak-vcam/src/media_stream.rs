@@ -72,14 +72,15 @@ impl CamSpeakMediaStream {
 
         let queue = unsafe { MFCreateEventQueue()? };
 
-        // Offer common capture modes in preference order (NV12 first for zero-copy FrameServer efficiency).
+        // Offer 1080p NV12 first so Windows FrameServer clients (OBS, Zoom, Meet, Discord)
+        // default to full 1080p sharpness for screen shares and HD webcams, with 720p right below.
         let modes: &[(u32, u32, u32, bool)] = &[
-            (1280, 720, 30, true),
             (1920, 1080, 30, true),
-            (1280, 720, 60, true),
+            (1280, 720, 30, true),
             (1920, 1080, 60, true),
-            (1280, 720, 30, false),
+            (1280, 720, 60, true),
             (1920, 1080, 30, false),
+            (1280, 720, 30, false),
         ];
 
         let mut media_types: Vec<Option<IMFMediaType>> = Vec::with_capacity(modes.len());
@@ -95,8 +96,8 @@ impl CamSpeakMediaStream {
             }
         }
 
-        let default_w = 1280usize;
-        let default_h = 720usize;
+        let default_w = 1920usize;
+        let default_h = 1080usize;
         Ok(Self {
             attrs,
             inner: Mutex::new(StreamInner {

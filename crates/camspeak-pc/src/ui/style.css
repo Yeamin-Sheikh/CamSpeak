@@ -384,6 +384,47 @@ body {
   color: #fde68a;
 }
 
+.monitor-popout-btn {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  appearance: none;
+  padding: 5px 10px;
+  border-radius: 6px;
+  background: rgba(16, 20, 24, 0.84);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  color: #eef2f6;
+  font-family: var(--font-sans);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease;
+}
+
+.monitor-popout-btn:hover {
+  background: rgba(24, 34, 42, 0.94);
+  border-color: var(--accent);
+}
+
+.aec-pill {
+  padding: 2px 7px;
+  border-radius: 5px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  color: var(--ink-muted);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.aec-pill[data-suppressing="true"] {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
 .monitor-phone-label {
   position: absolute;
   bottom: 12px;

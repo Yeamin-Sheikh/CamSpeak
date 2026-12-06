@@ -98,6 +98,17 @@ impl AudioJitterBuffer {
         f32::from_bits(self.inner.peak_bits.load(Ordering::Relaxed))
     }
 
+    /// Updates displayed VU meter RMS and peak levels after downstream DSP (such as PC-side AEC3)
+    /// so the meter reflects the clean echo-cancelled voice output rather than raw room speaker bleed.
+    pub fn set_meter_levels(&self, rms: f32, peak: f32) {
+        self.inner
+            .rms_bits
+            .store(rms.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+        self.inner
+            .peak_bits
+            .store(peak.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+    }
+
     pub fn underruns(&self) -> u64 {
         self.inner.underruns.load(Ordering::Relaxed)
     }

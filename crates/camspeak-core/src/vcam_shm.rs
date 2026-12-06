@@ -197,33 +197,107 @@ pub fn blit_nv12_aspect_fit(
     let off_x = ((dst_w - fit_w) / 2) & !1;
     let off_y = ((dst_h - fit_h) / 2) & !1;
 
-    // Nearest-neighbor Y plane copy using fixed-point stepping
+    // Fast fixed-point bilinear Y plane interpolation (8 fractional bits) so thin screen-share
+    // text strokes stay crisp and legible instead of dropping pixels like nearest-neighbor.
+    let x_step = if fit_w > 1 {
+        (((src_w - 1) as u64) << 8) / ((fit_w - 1) as u64)
+    } else {
+        0
+    };
+    let y_step = if fit_h > 1 {
+        (((src_h - 1) as u64) << 8) / ((fit_h - 1) as u64)
+    } else {
+        0
+    };
+    let max_sx = src_w - 1;
+    let max_sy = src_h - 1;
+
     for y in 0..fit_h {
-        let sy = (y * src_h) / fit_h;
-        let s_row = sy * src_w;
+        let fy = (y as u64) * y_step;
+        let sy0 = (fy >> 8) as usize;
+        let sy1 = (sy0 + 1).min(max_sy);
+        let wy = (fy & 0xFF) as u32;
+        let wy_inv = 256 - wy;
+        let row0 = sy0 * src_w;
+        let row1 = sy1 * src_w;
         let d_row = (off_y + y) * dst_w + off_x;
+
         for x in 0..fit_w {
-            let sx = (x * src_w) / fit_w;
-            dst[d_row + x] = src[s_row + sx];
+            let fx = (x as u64) * x_step;
+            let sx0 = (fx >> 8) as usize;
+            let sx1 = (sx0 + 1).min(max_sx);
+            let wx = (fx & 0xFF) as u32;
+            let wx_inv = 256 - wx;
+
+            let p00 = src[row0 + sx0] as u32;
+            let p10 = src[row0 + sx1] as u32;
+            let p01 = src[row1 + sx0] as u32;
+            let p11 = src[row1 + sx1] as u32;
+
+            let top = p00 * wx_inv + p10 * wx;
+            let bot = p01 * wx_inv + p11 * wx;
+            let val = (top * wy_inv + bot * wy + 32768) >> 16;
+            dst[d_row + x] = val as u8;
         }
     }
 
-    // Interleaved UV plane copy (half width in UV pairs, half height)
+    // Bilinear interleaved UV plane interpolation (half width in UV pairs, half height)
     let fit_uv_h = fit_h / 2;
     let fit_uv_w = fit_w / 2;
-    let src_uv_h = src_h / 2;
-    let src_uv_w = src_w / 2;
+    let src_uv_h = (src_h / 2).max(1);
+    let src_uv_w = (src_w / 2).max(1);
     let dst_uv_off_y = off_y / 2;
+    let ux_step = if fit_uv_w > 1 {
+        (((src_uv_w - 1) as u64) << 8) / ((fit_uv_w - 1) as u64)
+    } else {
+        0
+    };
+    let uy_step = if fit_uv_h > 1 {
+        (((src_uv_h - 1) as u64) << 8) / ((fit_uv_h - 1) as u64)
+    } else {
+        0
+    };
+    let max_sux = src_uv_w - 1;
+    let max_suy = src_uv_h - 1;
 
     for uy in 0..fit_uv_h {
-        let suy = (uy * src_uv_h) / fit_uv_h;
-        let s_row = src_y_len + suy * src_w;
+        let fuy = (uy as u64) * uy_step;
+        let suy0 = (fuy >> 8) as usize;
+        let suy1 = (suy0 + 1).min(max_suy);
+        let wy = (fuy & 0xFF) as u32;
+        let wy_inv = 256 - wy;
+        let row0 = src_y_len + suy0 * src_w;
+        let row1 = src_y_len + suy1 * src_w;
         let d_row = dst_y_len + (dst_uv_off_y + uy) * dst_w + off_x;
+
         for ux in 0..fit_uv_w {
-            let sux = ((ux * src_uv_w) / fit_uv_w) * 2;
+            let fux = (ux as u64) * ux_step;
+            let sux0 = ((fux >> 8) as usize) * 2;
+            let sux1 = (((fux >> 8) as usize + 1).min(max_sux)) * 2;
+            let wx = (fux & 0xFF) as u32;
+            let wx_inv = 256 - wx;
+
+            let u00 = src[row0 + sux0] as u32;
+            let u10 = src[row0 + sux1] as u32;
+            let u01 = src[row1 + sux0] as u32;
+            let u11 = src[row1 + sux1] as u32;
+            let u_val = ((u00 * wx_inv + u10 * wx) * wy_inv
+                + (u01 * wx_inv + u11 * wx) * wy
+                + 32768)
+                >> 16;
+
+            let v00 = src[row0 + sux0 + 1] as u32;
+            let v10 = src[row0 + sux1 + 1] as u32;
+            let v01 = src[row1 + sux0 + 1] as u32;
+            let v11 = src[row1 + sux1 + 1] as u32;
+            let v_val = ((v00 * wx_inv + v10 * wx) * wy_inv
+                + (v01 * wx_inv + v11 * wx) * wy
+                + 32768)
+                >> 16;
+
             let dx = ux * 2;
-            dst[d_row + dx] = src[s_row + sux];
-            dst[d_row + dx + 1] = src[s_row + sux + 1];
+            dst[d_row + dx] = u_val as u8;
+            dst[d_row + dx + 1] = v_val as u8;
         }
     }
 }
