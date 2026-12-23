@@ -50,7 +50,7 @@ class AudioCapturer(
             val sampleRate = 48000
             val channelConfig = AudioFormat.CHANNEL_IN_MONO
             val encoding = AudioFormat.ENCODING_PCM_16BIT
-            val chunkSamples = 960 // 20 ms @ 48 kHz
+            val chunkSamples = 480 // 10 ms @ 48 kHz matching WebRTC AEC3 frame quantum
             val chunkBytes = chunkSamples * 2
             val minBuf = AudioRecord.getMinBufferSize(sampleRate, channelConfig, encoding)
                 .coerceAtLeast(chunkBytes * 4)
@@ -66,14 +66,14 @@ class AudioCapturer(
                 if (muted.get()) {
                     onLevel(0f)
                     if (CamSpeakNative.nativeIsConnected()) {
-                        val ptsUs = frameIdx * 20_000L
+                        val ptsUs = frameIdx * 10_000L
                         frameIdx += 1
                         CamSpeakNative.nativePushAudioFrame(silence, sampleRate, 1, ptsUs)
                     }
                     synchronized(wakeLockObj) {
                         if (running.get() && muted.get()) {
                             try {
-                                wakeLockObj.wait(20)
+                                wakeLockObj.wait(10)
                             } catch (_: InterruptedException) {
                             }
                         }
@@ -108,7 +108,7 @@ class AudioCapturer(
                             continue
                         }
 
-                        val ptsUs = frameIdx * 20_000L
+                        val ptsUs = frameIdx * 10_000L
                         frameIdx += 1
 
                         // Compute normalized RMS for local VU meter bar.

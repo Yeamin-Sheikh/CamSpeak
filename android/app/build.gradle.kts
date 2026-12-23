@@ -4,7 +4,6 @@ import java.util.Properties
 plugins {
   alias(libs.plugins.android.application)
   alias(libs.plugins.compose.compiler)
-  alias(libs.plugins.kotlin.serialization)
 }
 
 // Load external release signing credentials from outside the repository so
@@ -23,13 +22,13 @@ val hasReleaseSigning = releaseSigningProps.getProperty("storeFile")?.let { file
 
 android {
   namespace = "com.camspeak.app"
-  compileSdk = 36
+  compileSdk = 37
   defaultConfig {
     applicationId = "com.camspeak.app"
     minSdk = 26
     targetSdk = 35
-    versionCode = 11
-    versionName = "1.2.0"
+    versionCode = 12
+    versionName = "1.2.1"
     ndk {
       // Universal ABI coverage: modern 64-bit phones, older 32-bit ARM phones, and emulators/x86_64 tablets.
       abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
@@ -97,7 +96,7 @@ dependencies {
   debugImplementation(libs.androidx.compose.ui.tooling)
 
   // Lightweight pure-Java ZXing core for offline QR pairing without Google Play Services.
-  implementation("com.google.zxing:core:3.5.3")
+  implementation("com.google.zxing:core:3.6.0")
 
   testImplementation(libs.junit)
 }

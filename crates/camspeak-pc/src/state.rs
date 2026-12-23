@@ -25,7 +25,6 @@ pub struct PreviewFrame {
 #[derive(Clone)]
 pub struct H264PreviewFrame {
     pub packet: Arc<Vec<u8>>,
-    pub is_key: bool,
 }
 
 pub struct AppState {

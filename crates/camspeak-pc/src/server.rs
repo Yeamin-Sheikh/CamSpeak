@@ -602,7 +602,7 @@ async fn handle_client(
                     MessageType::AudioFrame => {
                         if let Ok(meta) = AudioFrameMeta::decode(&plaintext) {
                             let pcm = &plaintext[AudioFrameMeta::SIZE..];
-                            state.audio_buf.push_pcm16_le(pcm, meta.sample_rate, meta.channels);
+                            state.audio_buf.push_pcm16_le_raw(pcm, meta.sample_rate, meta.channels);
                         }
                     }
                     MessageType::ControlAck => {
@@ -802,7 +802,6 @@ fn run_decode_worker(
                     if state.h264_preview_tx.receiver_count() > 0 {
                         let _ = state.h264_preview_tx.send(H264PreviewFrame {
                             packet: pkt_arc,
-                            is_key: is_idr,
                         });
                     }
                 }

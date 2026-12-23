@@ -41,8 +41,8 @@ struct AudioJitterInner {
 
 impl AudioJitterBuffer {
     pub fn new(sample_rate: u32) -> Self {
-        let max_samples = (sample_rate as usize * 120) / 1000; // 120 ms hard cap
-        let preroll_samples = (sample_rate as usize * 30) / 1000; // 30 ms cushion
+        let max_samples = (sample_rate as usize * 80) / 1000; // 80 ms hard cap keeps latency tight for AEC3
+        let preroll_samples = (sample_rate as usize * 20) / 1000; // 20 ms cushion
         Self {
             inner: Arc::new(AudioJitterInner {
                 samples: Mutex::new(VecDeque::with_capacity(max_samples)),
@@ -129,47 +129,39 @@ impl AudioJitterBuffer {
         self.inner.peak_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
     }
 
-    /// Pushes interleaved PCM16 little-endian audio bytes (mono or stereo) into the 48 kHz mono buffer.
-    /// Applies simple linear resampling if `src_rate != 48_000` so unusual Android devices still sound clean.
-    pub fn push_pcm16_le(&self, pcm_bytes: &[u8], src_rate: u32, channels: u8) {
-        let ch = channels.max(1) as usize;
-        let frame_bytes = ch * 2;
-        if pcm_bytes.len() < frame_bytes {
+    /// Pushes interleaved PCM16 little-endian audio bytes as clean linear unity-gain `f32` samples
+    /// without pre-clipping or noise-gating so downstream WebRTC AEC3 sees an undistorted linear
+    /// acoustic path from the speakers to the phone microphone.
+    pub fn push_pcm16_le_raw(&self, pcm_bytes: &[u8], src_rate: u32, channels: u8) {
+        let resampled = decode_and_resample_pcm16_le(pcm_bytes, src_rate, channels);
+        if resampled.is_empty() {
             return;
         }
-        let frame_count = pcm_bytes.len() / frame_bytes;
-        let mut mono = Vec::with_capacity(frame_count);
+        let muted = self.inner.muted.load(Ordering::Relaxed);
+        let processed: Vec<f32> = if muted {
+            self.inner.rms_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
+            self.inner.peak_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
+            vec![0.0; resampled.len()]
+        } else {
+            resampled
+        };
+        self.enqueue_samples(processed);
+    }
 
-        for i in 0..frame_count {
-            let base = i * frame_bytes;
-            let mut sum = 0.0f32;
-            for c in 0..ch {
-                let off = base + c * 2;
-                let s = i16::from_le_bytes([pcm_bytes[off], pcm_bytes[off + 1]]);
-                sum += (s as f32) / 32768.0;
-            }
-            mono.push(sum / (ch as f32));
+    /// Applies user gain, soft `tanh` limiter, noise gate, and updates VU meter levels AFTER
+    /// PC-side AEC3 and Noise Suppression so nonlinear gain/gating never degrades echo modeling.
+    pub fn apply_post_processing(&self, samples: &mut [f32]) {
+        if samples.is_empty() {
+            return;
+        }
+        let muted = self.inner.muted.load(Ordering::Relaxed);
+        if muted {
+            samples.fill(0.0);
+            self.inner.rms_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
+            self.inner.peak_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
+            return;
         }
 
-        // Linear resample to 48 kHz if the phone delivered 44.1 kHz or 16 kHz.
-        let resampled = if src_rate != DEFAULT_AUDIO_SAMPLE_RATE && src_rate > 0 && mono.len() > 1 {
-            let ratio = (src_rate as f64) / (DEFAULT_AUDIO_SAMPLE_RATE as f64);
-            let out_len = ((mono.len() as f64) / ratio).round().max(1.0) as usize;
-            let mut out = Vec::with_capacity(out_len);
-            for i in 0..out_len {
-                let pos = (i as f64) * ratio;
-                let idx = (pos as usize).min(mono.len() - 1);
-                let next = (idx + 1).min(mono.len() - 1);
-                let frac = (pos - idx as f64) as f32;
-                out.push(mono[idx] * (1.0 - frac) + mono[next] * frac);
-            }
-            out
-        } else {
-            mono
-        };
-
-        // Apply gain, soft tanh limiter, noise gate, and update VU meter.
-        let muted = self.inner.muted.load(Ordering::Relaxed);
         let gain = (self.inner.gain_pct.load(Ordering::Relaxed) as f32) / 100.0;
         let gate_neg_db = (self.inner.noise_gate_neg_db10.load(Ordering::Relaxed) as f32) / 10.0;
         let gate_thresh = if gate_neg_db >= 95.0 {
@@ -180,45 +172,33 @@ impl AudioJitterBuffer {
 
         let mut sum_sq = 0.0f32;
         let mut peak = 0.0f32;
-        let mut processed = Vec::with_capacity(resampled.len());
-
-        for &raw in &resampled {
-            let s = if muted {
-                0.0
+        for slot in samples.iter_mut() {
+            let boosted = *slot * gain;
+            let s = if boosted.abs() > 0.85 {
+                boosted.tanh()
             } else {
-                // Soft-clip via tanh above 0.9 to prevent harsh digital distortion when boosted.
-                let boosted = raw * gain;
-                if boosted.abs() > 0.85 {
-                    boosted.tanh()
-                } else {
-                    boosted
-                }
+                boosted
             };
+            *slot = s;
             sum_sq += s * s;
             let a = s.abs();
             if a > peak {
                 peak = a;
             }
-            processed.push(s);
         }
 
-        let rms = if processed.is_empty() {
-            0.0
-        } else {
-            (sum_sq / processed.len() as f32).sqrt()
-        };
-
+        let rms = (sum_sq / samples.len() as f32).sqrt();
         if gate_thresh > 0.0 && rms < gate_thresh {
-            for s in &mut processed {
-                *s = 0.0;
-            }
+            samples.fill(0.0);
             self.inner.rms_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
             self.inner.peak_bits.store(0.0f32.to_bits(), Ordering::Relaxed);
         } else {
             self.inner.rms_bits.store(rms.min(1.0).to_bits(), Ordering::Relaxed);
             self.inner.peak_bits.store(peak.min(1.0).to_bits(), Ordering::Relaxed);
         }
+    }
 
+    fn enqueue_samples(&self, processed: Vec<f32>) {
         let mut q = self.inner.samples.lock();
         if q.len() + processed.len() > self.inner.max_samples {
             // Trim oldest samples down to preroll cushion so latency never drifts upward.
@@ -232,6 +212,17 @@ impl AudioJitterBuffer {
         if q.len() >= self.inner.preroll_samples {
             self.inner.primed.store(true, Ordering::Relaxed);
         }
+    }
+
+    /// Pushes interleaved PCM16 little-endian audio bytes (mono or stereo) into the 48 kHz mono buffer
+    /// and applies gain, limiter, and noise gate inline.
+    pub fn push_pcm16_le(&self, pcm_bytes: &[u8], src_rate: u32, channels: u8) {
+        let mut processed = decode_and_resample_pcm16_le(pcm_bytes, src_rate, channels);
+        if processed.is_empty() {
+            return;
+        }
+        self.apply_post_processing(&mut processed);
+        self.enqueue_samples(processed);
     }
 
     /// Pulls `out.len()` mono `f32` samples for the Windows WASAPI render callback.
@@ -269,6 +260,43 @@ impl AudioJitterBuffer {
             *last = s;
             *slot = s;
         }
+    }
+}
+
+fn decode_and_resample_pcm16_le(pcm_bytes: &[u8], src_rate: u32, channels: u8) -> Vec<f32> {
+    let ch = channels.max(1) as usize;
+    let frame_bytes = ch * 2;
+    if pcm_bytes.len() < frame_bytes {
+        return Vec::new();
+    }
+    let frame_count = pcm_bytes.len() / frame_bytes;
+    let mut mono = Vec::with_capacity(frame_count);
+
+    for i in 0..frame_count {
+        let base = i * frame_bytes;
+        let mut sum = 0.0f32;
+        for c in 0..ch {
+            let off = base + c * 2;
+            let s = i16::from_le_bytes([pcm_bytes[off], pcm_bytes[off + 1]]);
+            sum += (s as f32) / 32768.0;
+        }
+        mono.push(sum / (ch as f32));
+    }
+
+    if src_rate != DEFAULT_AUDIO_SAMPLE_RATE && src_rate > 0 && mono.len() > 1 {
+        let ratio = (src_rate as f64) / (DEFAULT_AUDIO_SAMPLE_RATE as f64);
+        let out_len = ((mono.len() as f64) / ratio).round().max(1.0) as usize;
+        let mut out = Vec::with_capacity(out_len);
+        for i in 0..out_len {
+            let pos = (i as f64) * ratio;
+            let idx = (pos as usize).min(mono.len() - 1);
+            let next = (idx + 1).min(mono.len() - 1);
+            let frac = (pos - idx as f64) as f32;
+            out.push(mono[idx] * (1.0 - frac) + mono[next] * frac);
+        }
+        out
+    } else {
+        mono
     }
 }
 

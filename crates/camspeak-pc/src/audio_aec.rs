@@ -1,18 +1,25 @@
 //! PC-side Acoustic Echo Cancellation (AEC3) and Noise Suppression driven by Windows WASAPI Loopback.
 //!
-//! Why echo cancellation MUST run on the Windows PC rather than only on Android:
-//! - Android's built-in `AcousticEchoCanceler` only receives audio playing out of the phone's own
-//!   speaker; it has zero visibility into meeting audio coming from the PC's desktop/laptop speakers.
-//! - By capturing the Windows default playback endpoint via zero-driver WASAPI Loopback
-//!   (`AUDCLNT_STREAMFLAGS_LOOPBACK`) and feeding that far-end reference into pure-Rust WebRTC
-//!   AEC3 (`sonora`), CamSpeak estimates the exact acoustic + USB/Wi-Fi delay, models the room
-//!   impulse response, removes far-end voices even during double-talk, and stays transparent
-//!   when headphones are used.
+//! Why this implementation reliably eliminates speaker feedback loops with an external phone mic:
+//! 1. Silent WASAPI render keepalive: Windows shared-mode `AUDCLNT_STREAMFLAGS_LOOPBACK` pauses
+//!    packet delivery during silent gaps, which chops the AEC reference timeline and prevents
+//!    adaptive filter convergence. Keeping a zero-amplitude silent `IAudioRenderClient` running
+//!    on the same speaker endpoint (Microsoft's official loopback pattern) guarantees an unbroken,
+//!    hardware-clocked 10 ms reference stream.
+//! 2. Automatic active-speaker tracking (`IAudioMeterInformation`): Meetings often play on
+//!    `eCommunications` or a secondary desktop/monitor speaker rather than `eConsole`. We prefer
+//!    any actively-playing physical speaker, then `eCommunications`, then `eConsole`, and rebind
+//!    automatically if the user switches speakers or headphones mid-call.
+//! 3. External phone-mic AEC3 tuning (`EchoCanceller3Config`): Enables `has_clock_drift = true`
+//!    for independent phone/PC oscillators, extends delay search (`num_filters = 8`, ~900 ms) for
+//!    Wi-Fi + Bluetooth speaker latency, lengthens the adaptive echo tail to 96 ms for desk/room
+//!    reverb, and activates anti-howling suppression to kill repeating echo loops immediately.
 
 use camspeak_core::audio::DEFAULT_AUDIO_SAMPLE_RATE;
 use parking_lot::Mutex;
 use sonora::config::{
-    EchoCanceller, HighPassFilter, NoiseSuppression, NoiseSuppressionLevel, TransparentModeType,
+    EchoCanceller, EchoCanceller3Config, HighPassFilter, NoiseSuppression, NoiseSuppressionLevel,
+    TransparentModeType,
 };
 use sonora::{AudioProcessing, Config, StreamConfig};
 use std::collections::VecDeque;
@@ -20,11 +27,12 @@ use std::ptr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
 use windows::Win32::Media::Audio::{
     AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK,
-    DEVICE_STATE_ACTIVE, IAudioCaptureClient, IAudioClient, IMMDevice, IMMDeviceEnumerator,
-    MMDeviceEnumerator, WAVE_FORMAT_PCM, WAVEFORMATEX, WAVEFORMATEXTENSIBLE, eCommunications,
-    eConsole, eRender,
+    DEVICE_STATE_ACTIVE, IAudioCaptureClient, IAudioClient, IAudioRenderClient, IMMDevice,
+    IMMDeviceEnumerator, MMDeviceEnumerator, WAVE_FORMAT_PCM, WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
+    eCommunications, eConsole, eRender,
 };
 use windows::Win32::Media::KernelStreaming::KSDATAFORMAT_SUBTYPE_PCM;
 use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
@@ -46,8 +54,12 @@ const PKEY_DEVICE_FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
 
 /// 10 ms frame at 48 kHz mono (exact frame quantum required by WebRTC AEC3 / sonora).
 pub const AEC_FRAME_SAMPLES: usize = 480;
-/// Cap speaker loopback FIFO at 60 ms (6 blocks) so reference audio never lags behind real time.
-const MAX_RENDER_RING_SAMPLES: usize = AEC_FRAME_SAMPLES * 6;
+/// Pre-fill 20 ms of continuous loopback audio before popping so WASAPI render ticks never
+/// inject mid-word zero-padding gaps into AEC3's render delay buffer.
+const TARGET_RENDER_PREFILL_SAMPLES: usize = AEC_FRAME_SAMPLES * 2;
+/// High-water cap (80 ms) before trimming smoothly back to 30 ms to absorb long-run clock drift.
+const MAX_RENDER_RING_SAMPLES: usize = AEC_FRAME_SAMPLES * 8;
+const TRIM_TARGET_SAMPLES: usize = AEC_FRAME_SAMPLES * 3;
 
 fn is_virtual_cable_name(name: &str) -> bool {
     let lower = name.to_lowercase();
@@ -72,15 +84,59 @@ unsafe fn read_device_id(dev: &IMMDevice) -> Option<String> {
     s
 }
 
-/// Resolves the physical Windows speaker/headset playback endpoint for loopback reference,
-/// intentionally skipping VB-Audio Virtual Cable so we never feed our own virtual mic back into AEC.
+unsafe fn read_endpoint_peak(dev: &IMMDevice) -> f32 {
+    let meter: Result<IAudioMeterInformation, _> = dev.Activate(CLSCTX_ALL, None);
+    match meter {
+        Ok(m) => m.GetPeakValue().unwrap_or(0.0),
+        Err(_) => 0.0,
+    }
+}
+
+/// Scans all active physical Windows playback endpoints (skipping VB-CABLE) and returns the
+/// loudest currently audible speaker if any exceeds `min_peak` (e.g. meeting playing on an HDMI
+/// monitor or secondary speaker instead of `eConsole`).
+unsafe fn find_loudest_active_speaker(min_peak: f32) -> Option<(IMMDevice, String, String, f32)> {
+    let enumerator: IMMDeviceEnumerator =
+        CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+    let coll = enumerator
+        .EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)
+        .ok()?;
+    let count = coll.GetCount().unwrap_or(0);
+    let mut best: Option<(IMMDevice, String, String, f32)> = None;
+    for i in 0..count {
+        if let Ok(dev) = coll.Item(i) {
+            let name = read_device_friendly_name(&dev).unwrap_or_default();
+            if name.is_empty() || is_virtual_cable_name(&name) {
+                continue;
+            }
+            let peak = read_endpoint_peak(&dev);
+            if peak >= min_peak {
+                let replace = best.as_ref().map(|b| peak > b.3).unwrap_or(true);
+                if replace {
+                    let id = read_device_id(&dev).unwrap_or_else(|| name.clone());
+                    best = Some((dev, id, name, peak));
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Resolves the best physical Windows speaker/headset playback endpoint for AEC loopback reference:
+/// 1. Any non-virtual playback endpoint currently playing audible audio (`peak >= 0.004`).
+/// 2. Default Communications playback endpoint (`eCommunications`, used by Meet/Zoom/Teams/Discord).
+/// 3. Default Console playback endpoint (`eConsole`).
+/// 4. First active non-virtual playback endpoint.
 unsafe fn pick_speaker_reference_device() -> Result<(IMMDevice, String, String), String> {
+    if let Some((dev, id, name, _)) = find_loudest_active_speaker(0.004) {
+        return Ok((dev, id, name));
+    }
+
     let enumerator: IMMDeviceEnumerator =
         CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
             .map_err(|e| format!("CoCreateInstance(MMDeviceEnumerator) failed: {e}"))?;
 
-    // Prefer Windows default console or communications output if it is a real physical speaker/headset.
-    for role in [eConsole, eCommunications] {
+    for role in [eCommunications, eConsole] {
         if let Ok(dev) = enumerator.GetDefaultAudioEndpoint(eRender, role) {
             let name = read_device_friendly_name(&dev).unwrap_or_else(|| "Default Speakers".into());
             if !is_virtual_cable_name(&name) {
@@ -90,7 +146,6 @@ unsafe fn pick_speaker_reference_device() -> Result<(IMMDevice, String, String),
         }
     }
 
-    // Fallback: pick the first active non-virtual playback endpoint.
     let coll = enumerator
         .EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)
         .map_err(|e| format!("EnumAudioEndpoints failed: {e}"))?;
@@ -108,14 +163,39 @@ unsafe fn pick_speaker_reference_device() -> Result<(IMMDevice, String, String),
     Err("No physical speaker or headset playback endpoint found for AEC reference".to_string())
 }
 
-/// Lightweight background WASAPI Loopback capturer supplying 48 kHz mono far-end speaker audio
-/// to the real-time AEC3 processor.
+/// Starts a silent shared-mode `IAudioRenderClient` keepalive on `dev` so Windows WASAPI loopback
+/// continues emitting steady 10 ms packets even during pauses between words.
+unsafe fn start_silent_keepalive_render(dev: &IMMDevice) -> Option<IAudioClient> {
+    let client: IAudioClient = dev.Activate(CLSCTX_ALL, None).ok()?;
+    let mix_ptr = client.GetMixFormat().ok()?;
+    if mix_ptr.is_null() {
+        return None;
+    }
+    let init = client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 200_000, 0, mix_ptr, None);
+    CoTaskMemFree(Some(mix_ptr as *const _));
+    if init.is_err() {
+        return None;
+    }
+    let buf_frames = client.GetBufferSize().ok()?;
+    let render: IAudioRenderClient = client.GetService().ok()?;
+    if let Ok(_ptr) = render.GetBuffer(buf_frames) {
+        let _ = render.ReleaseBuffer(buf_frames, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32);
+    }
+    if client.Start().is_err() {
+        return None;
+    }
+    Some(client)
+}
+
+/// Lightweight background WASAPI Loopback capturer supplying unbroken 48 kHz mono far-end speaker
+/// audio to the real-time AEC3 processor.
 pub struct SpeakerLoopback {
     stop: Arc<AtomicBool>,
     enabled: Arc<AtomicBool>,
     streaming: Arc<AtomicBool>,
     loopback_ready: Arc<AtomicBool>,
     speaker_audible: Arc<AtomicBool>,
+    render_primed: Arc<AtomicBool>,
     device_name: Arc<Mutex<String>>,
     render_ring: Arc<Mutex<VecDeque<f32>>>,
 }
@@ -127,8 +207,11 @@ impl SpeakerLoopback {
         let streaming = Arc::new(AtomicBool::new(false));
         let loopback_ready = Arc::new(AtomicBool::new(false));
         let speaker_audible = Arc::new(AtomicBool::new(false));
+        let render_primed = Arc::new(AtomicBool::new(false));
         let device_name = Arc::new(Mutex::new(String::new()));
-        let render_ring = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_RENDER_RING_SAMPLES * 2)));
+        let render_ring = Arc::new(Mutex::new(VecDeque::with_capacity(
+            MAX_RENDER_RING_SAMPLES * 2,
+        )));
 
         let me = Arc::new(Self {
             stop: stop.clone(),
@@ -136,6 +219,7 @@ impl SpeakerLoopback {
             streaming: streaming.clone(),
             loopback_ready: loopback_ready.clone(),
             speaker_audible: speaker_audible.clone(),
+            render_primed: render_primed.clone(),
             device_name: device_name.clone(),
             render_ring: render_ring.clone(),
         });
@@ -153,8 +237,9 @@ impl SpeakerLoopback {
                     if !enabled.load(Ordering::Acquire) || !streaming.load(Ordering::Acquire) {
                         loopback_ready.store(false, Ordering::Release);
                         speaker_audible.store(false, Ordering::Release);
+                        render_primed.store(false, Ordering::Release);
                         render_ring.lock().clear();
-                        std::thread::sleep(Duration::from_millis(120));
+                        std::thread::sleep(Duration::from_millis(100));
                         continue;
                     }
 
@@ -165,22 +250,24 @@ impl SpeakerLoopback {
                             &streaming,
                             &loopback_ready,
                             &speaker_audible,
+                            &render_primed,
                             &device_name,
                             &render_ring,
                         )
                     };
                     loopback_ready.store(false, Ordering::Release);
                     speaker_audible.store(false, Ordering::Release);
+                    render_primed.store(false, Ordering::Release);
                     if let Err(msg) = res {
                         tracing::debug!("WASAPI speaker loopback standby: {msg}");
-                        for _ in 0..10 {
+                        for _ in 0..8 {
                             if stop.load(Ordering::Acquire)
                                 || !enabled.load(Ordering::Acquire)
                                 || !streaming.load(Ordering::Acquire)
                             {
                                 break;
                             }
-                            std::thread::sleep(Duration::from_millis(150));
+                            std::thread::sleep(Duration::from_millis(120));
                         }
                     }
                 }
@@ -199,6 +286,7 @@ impl SpeakerLoopback {
         if !on {
             self.render_ring.lock().clear();
             self.speaker_audible.store(false, Ordering::Release);
+            self.render_primed.store(false, Ordering::Release);
         }
     }
 
@@ -207,6 +295,7 @@ impl SpeakerLoopback {
         if !active {
             self.render_ring.lock().clear();
             self.speaker_audible.store(false, Ordering::Release);
+            self.render_primed.store(false, Ordering::Release);
         }
     }
 
@@ -226,16 +315,27 @@ impl SpeakerLoopback {
         self.device_name.lock().clone()
     }
 
-    /// Pulls one 10 ms (480-sample) 48 kHz mono far-end reference block for AEC3.
-    /// Pads with silence if no speaker audio was rendered during this interval.
+    /// Pulls one unbroken 10 ms (480-sample) 48 kHz mono far-end reference block for AEC3.
+    /// Waits for `TARGET_RENDER_PREFILL_SAMPLES` after startup/rebind so we never feed chopped
+    /// mid-speech zero-padding gaps into the adaptive filter.
     pub fn pull_render_frame(&self, out: &mut [f32; AEC_FRAME_SAMPLES]) {
         let mut q = self.render_ring.lock();
-        let avail = q.len().min(AEC_FRAME_SAMPLES);
-        for slot in out.iter_mut().take(avail) {
-            *slot = q.pop_front().unwrap_or(0.0);
+        if !self.render_primed.load(Ordering::Acquire) {
+            if q.len() >= TARGET_RENDER_PREFILL_SAMPLES {
+                self.render_primed.store(true, Ordering::Release);
+            } else {
+                out.fill(0.0);
+                return;
+            }
         }
-        if avail < AEC_FRAME_SAMPLES {
-            out[avail..].fill(0.0);
+        if q.len() < AEC_FRAME_SAMPLES {
+            // Brief underrun (e.g. during device rebind): hold silence and re-prime cleanly.
+            self.render_primed.store(false, Ordering::Release);
+            out.fill(0.0);
+            return;
+        }
+        for slot in out.iter_mut() {
+            *slot = q.pop_front().unwrap_or(0.0);
         }
     }
 
@@ -244,12 +344,14 @@ impl SpeakerLoopback {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 unsafe fn run_loopback_session(
     stop: &AtomicBool,
     enabled: &AtomicBool,
     streaming: &AtomicBool,
     loopback_ready: &AtomicBool,
     speaker_audible: &AtomicBool,
+    render_primed: &AtomicBool,
     device_name_out: &Mutex<String>,
     render_ring: &Mutex<VecDeque<f32>>,
 ) -> Result<(), String> {
@@ -284,7 +386,11 @@ unsafe fn run_loopback_session(
         sub != KSDATAFORMAT_SUBTYPE_PCM && bits_per_sample == 32
     };
 
-    // 100 ms shared-mode loopback buffer; polled every 8 ms so silence never stalls callbacks.
+    // Start silent keepalive render on the same speaker endpoint BEFORE loopback capture starts
+    // so Windows delivers continuous hardware-clocked 10 ms packets with zero silence gaps.
+    let keepalive = start_silent_keepalive_render(&dev);
+
+    // 100 ms shared-mode loopback buffer; polled every 5 ms so packets never bunch up.
     let init_res = client.Initialize(
         AUDCLNT_SHAREMODE_SHARED,
         AUDCLNT_STREAMFLAGS_LOOPBACK,
@@ -294,24 +400,41 @@ unsafe fn run_loopback_session(
         None,
     );
     CoTaskMemFree(Some(mix_ptr as *const _));
-    init_res.map_err(|e| format!("Loopback IAudioClient::Initialize failed: {e}"))?;
+    if let Err(e) = init_res {
+        if let Some(ref ka) = keepalive {
+            let _ = ka.Stop();
+        }
+        return Err(format!("Loopback IAudioClient::Initialize failed: {e}"));
+    }
 
-    let capture: IAudioCaptureClient = client
-        .GetService()
-        .map_err(|e| format!("GetService(IAudioCaptureClient) failed: {e}"))?;
-    client
-        .Start()
-        .map_err(|e| format!("Loopback IAudioClient::Start failed: {e}"))?;
+    let capture: IAudioCaptureClient = match client.GetService() {
+        Ok(c) => c,
+        Err(e) => {
+            if let Some(ref ka) = keepalive {
+                let _ = ka.Stop();
+            }
+            return Err(format!("GetService(IAudioCaptureClient) failed: {e}"));
+        }
+    };
+    if let Err(e) = client.Start() {
+        if let Some(ref ka) = keepalive {
+            let _ = ka.Stop();
+        }
+        return Err(format!("Loopback IAudioClient::Start failed: {e}"));
+    }
 
+    render_ring.lock().clear();
+    render_primed.store(false, Ordering::Release);
     *device_name_out.lock() = active_name.clone();
     loopback_ready.store(true, Ordering::Release);
     tracing::info!(
-        "AEC3 speaker loopback active on '{}' ({} Hz, {} ch, {} {})",
+        "AEC3 speaker loopback active on '{}' ({} Hz, {} ch, {} {}, keepalive={})",
         active_name,
         sample_rate,
         channels,
         bits_per_sample,
-        if is_float { "float" } else { "pcm" }
+        if is_float { "float" } else { "pcm" },
+        keepalive.is_some()
     );
 
     let mut mono_raw = Vec::with_capacity(2048);
@@ -324,14 +447,28 @@ unsafe fn run_loopback_session(
         && enabled.load(Ordering::Acquire)
         && streaming.load(Ordering::Acquire)
     {
-        // Re-check default Windows speaker every 1.5s so plugging in headphones or changing
-        // playback output automatically switches the loopback reference with zero clicks.
-        if last_device_check.elapsed() >= Duration::from_millis(1500) {
+        // Every 600 ms, check whether another physical speaker/headset is actively playing audio
+        // while our current endpoint is silent (e.g. Meet playing on HDMI monitor or Bluetooth
+        // headset instead of default console speakers), or if default communications changed.
+        if last_device_check.elapsed() >= Duration::from_millis(600) {
             last_device_check = Instant::now();
-            if let Ok((_, latest_id, _)) = pick_speaker_reference_device() {
-                if latest_id != active_id {
-                    tracing::info!("Default Windows playback device changed; rebinding AEC3 loopback.");
-                    break;
+            let currently_quiet = last_audible.elapsed() >= Duration::from_millis(450);
+            if currently_quiet {
+                if let Some((_, loud_id, loud_name, _)) = find_loudest_active_speaker(0.006) {
+                    if loud_id != active_id {
+                        tracing::info!(
+                            "Active audio detected on '{}'; switching AEC3 speaker reference.",
+                            loud_name
+                        );
+                        break;
+                    }
+                } else if let Ok((_, default_id, _)) = pick_speaker_reference_device() {
+                    if default_id != active_id {
+                        tracing::info!(
+                            "Default Windows playback device changed; rebinding AEC3 loopback."
+                        );
+                        break;
+                    }
                 }
             }
         }
@@ -359,7 +496,8 @@ unsafe fn run_loopback_session(
 
             let n = frames_read as usize;
             if n > 0 {
-                let silent = (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0 || data_ptr.is_null();
+                let silent =
+                    (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0 || data_ptr.is_null();
                 mono_raw.clear();
                 let mut sum_sq = 0.0f32;
 
@@ -418,7 +556,7 @@ unsafe fn run_loopback_session(
 
                 let mut q = render_ring.lock();
                 if q.len() + mono_48k.len() > MAX_RENDER_RING_SAMPLES {
-                    let excess = (q.len() + mono_48k.len()).saturating_sub(MAX_RENDER_RING_SAMPLES);
+                    let excess = (q.len() + mono_48k.len()).saturating_sub(TRIM_TARGET_SAMPLES);
                     let drain = excess.min(q.len());
                     q.drain(0..drain);
                 }
@@ -438,10 +576,13 @@ unsafe fn run_loopback_session(
             last_audible.elapsed() < Duration::from_millis(650),
             Ordering::Release,
         );
-        std::thread::sleep(Duration::from_millis(8));
+        std::thread::sleep(Duration::from_millis(5));
     }
 
     let _ = client.Stop();
+    if let Some(ref ka) = keepalive {
+        let _ = ka.Stop();
+    }
     if let Some(err) = loop_err {
         Err(err)
     } else {
@@ -449,8 +590,48 @@ unsafe fn run_loopback_session(
     }
 }
 
+/// Builds a WebRTC AEC3 configuration tuned specifically for an external Android phone microphone
+/// sitting near Windows desktop/laptop speakers over USB or Wi-Fi.
+fn build_external_phone_aec3_config() -> EchoCanceller3Config {
+    let mut cfg = EchoCanceller3Config::default();
+
+    // 1. Wide automatic delay estimation (~900 ms) covering wired, HDMI, USB, and Bluetooth
+    //    speakers plus Android capture + Wi-Fi/USB jitter buffer latency.
+    cfg.delay.num_filters = 8;
+    cfg.delay.default_delay = 25; // 100 ms initial guess (25 * 4 ms blocks)
+    cfg.delay.delay_headroom_samples = 64;
+    cfg.delay.hysteresis_limit_blocks = 1;
+
+    // 2. Extended adaptive echo tail (96 ms refined, 80 ms coarse) to model desk reflections
+    //    and room reverberation cleanly.
+    cfg.filter.refined.length_blocks = 24;
+    cfg.filter.refined_initial.length_blocks = 16;
+    cfg.filter.coarse.length_blocks = 20;
+    cfg.filter.coarse_initial.length_blocks = 14;
+    cfg.filter.high_pass_filter_echo_reference = true;
+
+    // 3. Independent phone and PC crystal clocks always have slight ppm clock drift.
+    cfg.echo_removal_control.has_clock_drift = true;
+    cfg.echo_removal_control.transparent_mode = TransparentModeType::Legacy;
+
+    // 4. Phone mics sitting beside loud laptop/desktop speakers can saturate and create
+    //    nonlinear harmonics; strengthen single-talk echo suppression and anti-howling
+    //    while keeping double-talk speech natural.
+    cfg.ep_strength.echo_can_saturate = true;
+    cfg.suppressor.normal_tuning.mask_lf.enr_transparent = 0.22;
+    cfg.suppressor.normal_tuning.mask_lf.enr_suppress = 0.32;
+    cfg.suppressor.normal_tuning.mask_hf.enr_transparent = 0.06;
+    cfg.suppressor.normal_tuning.mask_hf.enr_suppress = 0.10;
+    cfg.suppressor.high_bands_suppression.max_gain_during_echo = 0.15;
+    cfg.suppressor.high_bands_suppression.anti_howling_gain = 0.05;
+    cfg.suppressor.conservative_hf_suppression = true;
+
+    cfg.validate();
+    cfg
+}
+
 /// Real-time 48 kHz mono WebRTC AEC3 + High-Pass Filter + Noise Suppression processor
-/// invoked on the WASAPI virtual-mic render thread before writing into `CABLE Input`.
+/// invoked on the WASAPI virtual-mic render thread BEFORE post-gain, noise gate, and soft limiter.
 pub struct AecProcessor {
     apm: AudioProcessing,
     in_fifo: VecDeque<f32>,
@@ -470,9 +651,9 @@ impl AecProcessor {
             }),
             echo_canceller: Some(EchoCanceller {
                 enforce_high_pass_filtering: true,
-                // Bayesian HMM transparent mode detects headsets automatically and stays
-                // transparent with zero speech coloration when no speaker echo is present.
-                transparent_mode: TransparentModeType::Hmm,
+                // Legacy transparent mode avoids prematurely disabling suppression during the
+                // initial 1-2s lock-on window on higher-delay Wi-Fi/speaker paths.
+                transparent_mode: TransparentModeType::Legacy,
             }),
             noise_suppression: Some(NoiseSuppression {
                 level: NoiseSuppressionLevel::Moderate,
@@ -481,13 +662,15 @@ impl AecProcessor {
             ..Default::default()
         };
 
+        let aec3_cfg = build_external_phone_aec3_config();
         let mut apm = AudioProcessing::builder()
             .config(cfg)
+            .echo_canceller3_config(aec3_cfg)
             .capture_config(stream_cfg)
             .render_config(stream_cfg)
             .build();
-        // Hint ~55 ms nominal speaker-to-phone round-trip delay (AEC3 still adapts dynamically up to ~500 ms).
-        let _ = apm.set_stream_delay_ms(55);
+        // Hint ~90 ms nominal speaker-to-phone round-trip delay (AEC3 adapts dynamically up to ~900 ms).
+        let _ = apm.set_stream_delay_ms(90);
 
         Self {
             apm,
@@ -506,11 +689,11 @@ impl AecProcessor {
         self.out_fifo.clear();
     }
 
-    /// Processes an arbitrary-length 48 kHz mono mic buffer in-place using strict 10 ms AEC3 blocks
-    /// aligned against the live speaker loopback reference. Returns `(rms, peak)` of the clean output.
-    pub fn process_in_place(&mut self, samples: &mut [f32], loopback: &SpeakerLoopback) -> (f32, f32) {
+    /// Processes an arbitrary-length 48 kHz mono linear mic buffer in-place using strict 10 ms
+    /// AEC3 blocks aligned against the live speaker loopback reference.
+    pub fn process_in_place(&mut self, samples: &mut [f32], loopback: &SpeakerLoopback) {
         if samples.is_empty() {
-            return (0.0, 0.0);
+            return;
         }
 
         self.in_fifo.extend(samples.iter().copied());
@@ -530,37 +713,20 @@ impl AecProcessor {
             self.out_fifo.extend(self.cap_out.iter().copied());
         }
 
-        let mut sum_sq = 0.0f32;
-        let mut peak = 0.0f32;
         if self.out_fifo.len() >= samples.len() {
             for slot in samples.iter_mut() {
-                let s = self.out_fifo.pop_front().unwrap_or(0.0).clamp(-1.0, 1.0);
-                *slot = s;
-                sum_sq += s * s;
-                let a = s.abs();
-                if a > peak {
-                    peak = a;
-                }
+                *slot = self.out_fifo.pop_front().unwrap_or(0.0).clamp(-1.0, 1.0);
             }
         } else {
-            // Initial 10 ms priming frame: output silence cleanly while AEC3 builds its first block.
+            // Initial priming frame: output silence cleanly while AEC3 builds its first 10 ms block.
             let avail = self.out_fifo.len();
             for slot in samples.iter_mut().take(avail) {
-                let s = self.out_fifo.pop_front().unwrap_or(0.0).clamp(-1.0, 1.0);
-                *slot = s;
-                sum_sq += s * s;
-                let a = s.abs();
-                if a > peak {
-                    peak = a;
-                }
+                *slot = self.out_fifo.pop_front().unwrap_or(0.0).clamp(-1.0, 1.0);
             }
             for slot in samples.iter_mut().skip(avail) {
                 *slot = 0.0;
             }
         }
-
-        let rms = (sum_sq / samples.len() as f32).sqrt();
-        (rms, peak)
     }
 
     /// Processes one synthetic render + capture 10 ms frame directly (used by unit tests).
@@ -586,54 +752,164 @@ impl AecProcessor {
 mod tests {
     use super::*;
 
-    #[test]
-    fn aec3_converges_and_suppresses_delayed_speaker_echo() {
+    fn synth_speech_block(
+        block_idx: usize,
+        seed: &mut u32,
+        lp_state: &mut f32,
+        freq_hz: f32,
+    ) -> [f32; AEC_FRAME_SAMPLES] {
+        let mut buf = [0.0f32; AEC_FRAME_SAMPLES];
+        for (i, slot) in buf.iter_mut().enumerate() {
+            *seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let noise = ((*seed >> 16) as i16 as f32) / 32768.0;
+            // Concentrate broadband random energy in the 200-3400 Hz speech band
+            // so 4 kHz decimation preserves realistic speech correlation.
+            *lp_state += 0.22 * (noise - *lp_state);
+            let t = (block_idx * AEC_FRAME_SAMPLES + i) as f32 / 48000.0;
+            let env = 0.55 + 0.45 * (t * 2.0 * std::f32::consts::PI * 3.7).sin();
+            let pitch = freq_hz + 35.0 * (t * 2.0 * std::f32::consts::PI * 1.1).sin();
+            *slot = (*lp_state * 0.70 + (t * 2.0 * std::f32::consts::PI * pitch).sin() * 0.06)
+                * env;
+        }
+        buf
+    }
+
+    fn run_echo_scenario(delay_ms: usize, reverb: bool) -> f64 {
         let mut aec = AecProcessor::new();
-        // Simulate 1.2 seconds of broadband pseudo-speech coming out of PC speakers,
-        // leaking into the phone microphone 40 ms (1920 samples) later at 0.45 amplitude.
-        let delay_blocks = 4usize; // 40 ms
+        let delay_blocks = delay_ms / 10;
         let mut delay_line: VecDeque<[f32; AEC_FRAME_SAMPLES]> = VecDeque::new();
-        for _ in 0..delay_blocks {
+        for _ in 0..(delay_blocks + 2) {
             delay_line.push_back([0.0; AEC_FRAME_SAMPLES]);
         }
 
         let mut seed: u32 = 0x1234_5678;
-        let mut initial_energy = 0.0f64;
-        let mut final_energy = 0.0f64;
+        let mut lp_state: f32 = 0.0;
+        let mut steady_in_energy = 0.0f64;
+        let mut steady_out_energy = 0.0f64;
 
-        for block_idx in 0..120 {
-            let mut render = [0.0f32; AEC_FRAME_SAMPLES];
-            for i in 0..AEC_FRAME_SAMPLES {
-                // Speech-like modulated pseudo-random signal
-                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
-                let noise = ((seed >> 16) as i16 as f32) / 32768.0;
-                let t = (block_idx * AEC_FRAME_SAMPLES + i) as f32 / 48000.0;
-                let env = 0.5 + 0.5 * (t * 2.0 * std::f32::consts::PI * 3.5).sin();
-                render[i] = (noise * 0.35 + (t * 2.0 * std::f32::consts::PI * 340.0).sin() * 0.25) * env;
-            }
+        // Measure across 3.0s so long 320 ms Bluetooth/HDMI echo paths exit the 2.5s initial
+        // adaptation window before checking steady-state residual attenuation on the same window.
+        for block_idx in 0..300 {
+            let render = synth_speech_block(block_idx, &mut seed, &mut lp_state, 340.0);
             delay_line.push_back(render);
-            let delayed = delay_line.pop_front().unwrap();
+            let tap2 = delay_line.pop_front().unwrap(); // +20 ms room reflection
+            let tap1 = delay_line[0]; // +10 ms desk reflection
+            let tap0 = delay_line[1]; // exact `delay_blocks` ago
+
             let mut capture = [0.0f32; AEC_FRAME_SAMPLES];
             for i in 0..AEC_FRAME_SAMPLES {
-                capture[i] = delayed[i] * 0.45;
+                let mut e = tap0[i] * 0.55;
+                if reverb {
+                    e += tap1[i] * 0.22 + tap2[i] * 0.10;
+                }
+                capture[i] = e.clamp(-1.0, 1.0);
             }
 
             let out = aec.process_test_block(&render, &capture);
             let e_in: f64 = capture.iter().map(|&s| (s as f64) * (s as f64)).sum();
             let e_out: f64 = out.iter().map(|&s| (s as f64) * (s as f64)).sum();
-            if (10..30).contains(&block_idx) {
-                initial_energy += e_in;
-            }
-            if block_idx >= 90 {
-                final_energy += e_out;
+            if block_idx >= 240 {
+                steady_in_energy += e_in;
+                steady_out_energy += e_out;
             }
         }
 
-        assert!(initial_energy > 1.0, "test echo energy should be significant");
-        let attenuation_db = 10.0 * (initial_energy / final_energy.max(1e-12)).log10();
+        assert!(steady_in_energy > 1.0, "test echo energy should be significant");
+        let att_db = 10.0 * (steady_in_energy / steady_out_energy.max(1e-12)).log10();
+        let stats = aec.apm.statistics();
+        println!(
+            "AEC3 scenario delay={delay_ms}ms reverb={reverb}: att={att_db:.2} dB, stats.delay_ms={:?}, stats.erle={:?}",
+            stats.delay_ms, stats.echo_return_loss_enhancement
+        );
+        if let Some(d) = stats.delay_ms {
+            assert!(
+                (d - delay_ms as i32).abs() <= 36,
+                "expected stats.delay_ms within +-36 ms of {delay_ms} ms, got {d} ms"
+            );
+        }
+        att_db
+    }
+
+    #[test]
+    fn aec3_suppresses_180ms_wifi_desktop_speaker_echo_with_reverb() {
+        let att_db = run_echo_scenario(180, true);
         assert!(
-            attenuation_db > 15.0,
-            "expected >15 dB echo attenuation after convergence, got {attenuation_db:.1} dB"
+            att_db > 18.0,
+            "expected >18 dB echo attenuation at 180 ms delay + reverb, got {att_db:.1} dB"
+        );
+    }
+
+    #[test]
+    fn aec3_suppresses_320ms_bluetooth_or_hdmi_speaker_echo() {
+        let att_db = run_echo_scenario(320, true);
+        assert!(
+            att_db > 15.0,
+            "expected >15 dB echo attenuation at 320 ms delay + reverb, got {att_db:.1} dB"
+        );
+    }
+
+    #[test]
+    fn aec3_preserves_nearend_voice_during_double_talk() {
+        let mut aec = AecProcessor::new();
+        let mut aec_baseline = AecProcessor::new();
+        let delay_blocks = 15usize; // 150 ms
+        let mut delay_line: VecDeque<[f32; AEC_FRAME_SAMPLES]> = VecDeque::new();
+        for _ in 0..delay_blocks {
+            delay_line.push_back([0.0; AEC_FRAME_SAMPLES]);
+        }
+        let mut far_seed: u32 = 0xAAAA_1111;
+        let mut near_seed: u32 = 0x5555_9999;
+        let mut far_lp: f32 = 0.0;
+        let mut near_lp: f32 = 0.0;
+        let silent_render = [0.0f32; AEC_FRAME_SAMPLES];
+
+        let mut single_talk_out = 0.0f64;
+        let mut double_talk_out = 0.0f64;
+        let mut baseline_near_out = 0.0f64;
+
+        // Run 3.2 s so double-talk starts at 2.6 s after AEC3 exits the 2.5 s initial state.
+        for block_idx in 0..320 {
+            let render = synth_speech_block(block_idx, &mut far_seed, &mut far_lp, 310.0);
+            delay_line.push_back(render);
+            let delayed = delay_line.pop_front().unwrap();
+            let near = if block_idx >= 260 {
+                synth_speech_block(block_idx, &mut near_seed, &mut near_lp, 620.0)
+            } else {
+                [0.0; AEC_FRAME_SAMPLES]
+            };
+
+            let mut near_scaled = [0.0f32; AEC_FRAME_SAMPLES];
+            let mut capture = [0.0f32; AEC_FRAME_SAMPLES];
+            for i in 0..AEC_FRAME_SAMPLES {
+                let ns = (near[i] * 0.70).clamp(-1.0, 1.0);
+                near_scaled[i] = ns;
+                capture[i] = (delayed[i] * 0.45 + ns).clamp(-1.0, 1.0);
+            }
+
+            let out = aec.process_test_block(&render, &capture);
+            let base_out = aec_baseline.process_test_block(&silent_render, &near_scaled);
+            let e_out: f64 = out.iter().map(|&s| (s as f64) * (s as f64)).sum();
+            let e_base: f64 = base_out.iter().map(|&s| (s as f64) * (s as f64)).sum();
+            if (210..250).contains(&block_idx) {
+                single_talk_out += e_out;
+            }
+            if (275..315).contains(&block_idx) {
+                double_talk_out += e_out;
+                baseline_near_out += e_base;
+            }
+        }
+
+        let ratio = double_talk_out / baseline_near_out.max(1e-12);
+        println!(
+            "AEC3 double-talk: double_out={double_talk_out:.2}, baseline_out={baseline_near_out:.2} ({:.1}% preserved), single_echo={single_talk_out:.4}",
+            ratio * 100.0
+        );
+
+        // Near-end speech during double-talk must pass through far louder than suppressed single-talk echo
+        // and preserve a healthy fraction of the zero-echo HPF+NS baseline.
+        assert!(
+            baseline_near_out > 1.0 && double_talk_out > single_talk_out * 20.0 && ratio > 0.35,
+            "expected clear nearend voice during double-talk (double={double_talk_out:.2}, baseline={baseline_near_out:.2}, single_echo={single_talk_out:.4})"
         );
     }
 }

@@ -302,11 +302,11 @@ fn run_wasapi_render_loop(
             sub != KSDATAFORMAT_SUBTYPE_PCM && bits_per_sample == 32
         };
 
-        // 20 ms shared-mode buffer (200_000 in 100ns units).
+        // 10 ms shared-mode buffer (100_000 in 100ns units) matching WebRTC AEC3's 10 ms frame quantum.
         let init_res = client.Initialize(
             AUDCLNT_SHAREMODE_SHARED,
             AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-            200_000,
+            100_000,
             0,
             mix_ptr,
             None,
@@ -391,13 +391,15 @@ fn run_wasapi_render_loop(
                 && !state.audio_buf.is_muted()
                 && state.speaker_loopback.is_enabled();
             if run_aec {
-                let (rms, peak) = aec.process_in_place(&mut mono_48k, &state.speaker_loopback);
-                state.audio_buf.set_meter_levels(rms, peak);
+                aec.process_in_place(&mut mono_48k, &state.speaker_loopback);
                 aec_was_active = true;
             } else if aec_was_active {
                 aec.reset_fifos();
                 aec_was_active = false;
             }
+            // Apply user gain, soft limiter, noise gate, and VU meter AFTER AEC3 so nonlinear
+            // distortion or gating never interferes with speaker echo cancellation.
+            state.audio_buf.apply_post_processing(&mut mono_48k);
 
             let dst_ptr = match render.GetBuffer(frames_avail as u32) {
                 Ok(p) => p,
