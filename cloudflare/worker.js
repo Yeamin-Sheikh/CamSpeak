@@ -38,11 +38,116 @@ function escapeHtml(str) {
     .replaceAll('"', "&quot;");
 }
 
+function decodeXmlEntities(str) {
+  return String(str ?? "")
+    .replaceAll("&lt;", "<")
+    .replaceAll("&gt;", ">")
+    .replaceAll("&quot;", '"')
+    .replaceAll("&#39;", "'")
+    .replaceAll("&apos;", "'")
+    .replaceAll("&amp;", "&");
+}
+
+function atomContentToNotes(rawContent) {
+  const decoded = decodeXmlEntities(rawContent);
+  return decoded
+    .replace(/<li[^>]*>/gi, "\n- ")
+    .replace(/<\/li>/gi, "")
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<\/p>/gi, "\n")
+    .replace(/<[^>]+>/g, "")
+    .split("\n")
+    .map((line) => line.replace(/\s+/g, " ").trim())
+    .filter(Boolean)
+    .join("\n")
+    .trim();
+}
+
+/**
+ * Fetches release timestamp and bullet notes from GitHub's public Atom feed,
+ * which is not subject to the unauthenticated api.github.com 60 req/hr limit.
+ */
+async function fetchFallbackReleaseMetadata(tag) {
+  try {
+    const atomResp = await fetch(`https://github.com/${GITHUB_REPO}/releases.atom`, {
+      headers: { "User-Agent": "CamSpeak-Cloudflare-Worker/1.0" },
+      redirect: "follow",
+    });
+    if (!atomResp.ok) {
+      return { released_at: "", notes: "" };
+    }
+    const xml = await atomResp.text();
+    const entries = [...xml.matchAll(/<entry>([\s\S]*?)<\/entry>/gi)].map((m) => m[1]);
+    if (entries.length === 0) {
+      return { released_at: "", notes: "" };
+    }
+    const matched =
+      entries.find((entry) => entry.includes(`/releases/tag/${tag}`) || entry.includes(`/${tag}</id>`)) ||
+      entries[0];
+    const updatedMatch = matched.match(/<updated>([^<]+)<\/updated>/i);
+    const contentMatch = matched.match(/<content[^>]*>([\s\S]*?)<\/content>/i);
+    return {
+      released_at: updatedMatch ? updatedMatch[1].trim() : "",
+      notes: contentMatch ? atomContentToNotes(contentMatch[1]) : "",
+    };
+  } catch {
+    return { released_at: "", notes: "" };
+  }
+}
+
+/**
+ * Fallback manifest builder using GitHub Releases CDN directly (`checksums.json`
+ * plus Atom feed metadata) when api.github.com returns HTTP 403/429.
+ */
+async function fetchManifestFromReleaseAssets(origin) {
+  const csResp = await fetch(
+    `https://github.com/${GITHUB_REPO}/releases/latest/download/checksums.json`,
+    {
+      headers: { "User-Agent": "CamSpeak-Cloudflare-Worker/1.0" },
+      redirect: "follow",
+    },
+  );
+  if (!csResp.ok) {
+    throw new Error(`GitHub Releases checksums.json returned HTTP ${csResp.status}`);
+  }
+  const checksums = await csResp.json();
+  const version = String(checksums.version || "").replace(/^v/i, "").trim();
+  if (!version) {
+    throw new Error("checksums.json missing version field");
+  }
+  const tag = `v${version}`;
+  const meta = await fetchFallbackReleaseMetadata(tag);
+
+  const normalizeEntry = (entry, routePath) => {
+    if (!entry?.filename) return null;
+    const sha256 =
+      entry.sha256 && /^[a-f0-9]{64}$/i.test(entry.sha256)
+        ? entry.sha256.toLowerCase()
+        : "";
+    return {
+      url: `${origin}${routePath}`,
+      upstream_url: `https://github.com/${GITHUB_REPO}/releases/download/${tag}/${entry.filename}`,
+      sha256,
+      size_bytes: Number(entry.size_bytes) || 0,
+      filename: entry.filename,
+    };
+  };
+
+  return {
+    version,
+    released_at: meta.released_at,
+    notes: meta.notes,
+    windows: normalizeEntry(checksums.windows, "/download/windows"),
+    android: normalizeEntry(checksums.android, "/download/android"),
+  };
+}
+
 /**
  * Fetches latest GitHub Release metadata and merges SHA-256 digests from checksums.json
- * (or GitHub's native asset.digest field as fallback).
+ * (or GitHub's native asset.digest field as fallback). Falls back to GitHub Releases CDN
+ * checksums.json + Atom feed when api.github.com rate-limits shared Worker IPs.
  */
-async function fetchUpstreamManifest(origin, fresh = false) {
+async function fetchUpstreamManifest(origin, fresh = false, env = {}) {
   const cache = caches.default;
   const cacheKey = new Request(`${origin}/__internal/manifest-v1`, { method: "GET" });
 
@@ -57,66 +162,72 @@ async function fetchUpstreamManifest(origin, fresh = false) {
     "User-Agent": "CamSpeak-Cloudflare-Worker/1.0",
     "Accept": "application/vnd.github+json",
   };
+  if (env?.GITHUB_TOKEN) {
+    ghHeaders["Authorization"] = `Bearer ${env.GITHUB_TOKEN}`;
+  }
 
+  let manifest = null;
   const relResp = await fetch(GITHUB_API_LATEST, { headers: ghHeaders });
   if (!relResp.ok) {
-    throw new Error(`GitHub Releases API returned HTTP ${relResp.status}`);
-  }
-  const rel = await relResp.json();
-  const assets = Array.isArray(rel.assets) ? rel.assets : [];
+    console.warn(JSON.stringify({ event: "github_api_fallback", status: relResp.status }));
+    manifest = await fetchManifestFromReleaseAssets(origin);
+  } else {
+    const rel = await relResp.json();
+    const assets = Array.isArray(rel.assets) ? rel.assets : [];
 
-  const winAsset = assets.find((a) => /^CamSpeak-Setup-.*\.exe$/i.test(a.name));
-  const apkAsset = assets.find((a) => /^CamSpeak-Android-.*\.apk$/i.test(a.name));
-  const checksumAsset = assets.find((a) => a.name.toLowerCase() === "checksums.json");
+    const winAsset = assets.find((a) => /^CamSpeak-Setup-.*\.exe$/i.test(a.name));
+    const apkAsset = assets.find((a) => /^CamSpeak-Android-.*\.apk$/i.test(a.name));
+    const checksumAsset = assets.find((a) => a.name.toLowerCase() === "checksums.json");
 
-  let checksums = {};
-  if (checksumAsset?.browser_download_url) {
-    try {
-      const csResp = await fetch(checksumAsset.browser_download_url, {
-        headers: { "User-Agent": "CamSpeak-Cloudflare-Worker/1.0" },
-        redirect: "follow",
-      });
-      if (csResp.ok) {
-        checksums = await csResp.json();
+    let checksums = {};
+    if (checksumAsset?.browser_download_url) {
+      try {
+        const csResp = await fetch(checksumAsset.browser_download_url, {
+          headers: { "User-Agent": "CamSpeak-Cloudflare-Worker/1.0" },
+          redirect: "follow",
+        });
+        if (csResp.ok) {
+          checksums = await csResp.json();
+        }
+      } catch {
+        // Fallback to GitHub asset.digest if checksums.json fetch fails transiently.
       }
-    } catch {
-      // Fallback to GitHub asset.digest if checksums.json fetch fails transiently.
     }
+
+    const extractDigest = (asset, checksumEntry) => {
+      if (checksumEntry?.sha256 && /^[a-f0-9]{64}$/i.test(checksumEntry.sha256)) {
+        return checksumEntry.sha256.toLowerCase();
+      }
+      const raw = asset?.digest || "";
+      const stripped = raw.startsWith("sha256:") ? raw.slice(7) : raw;
+      return /^[a-f0-9]{64}$/i.test(stripped) ? stripped.toLowerCase() : "";
+    };
+
+    const version = String(rel.tag_name || "1.0.0").replace(/^v/i, "");
+    manifest = {
+      version,
+      released_at: rel.published_at || "",
+      notes: (rel.body || "").trim(),
+      windows: winAsset
+        ? {
+            url: `${origin}/download/windows`,
+            upstream_url: winAsset.browser_download_url,
+            sha256: extractDigest(winAsset, checksums.windows),
+            size_bytes: winAsset.size || checksums.windows?.size_bytes || 0,
+            filename: winAsset.name,
+          }
+        : null,
+      android: apkAsset
+        ? {
+            url: `${origin}/download/android`,
+            upstream_url: apkAsset.browser_download_url,
+            sha256: extractDigest(apkAsset, checksums.android),
+            size_bytes: apkAsset.size || checksums.android?.size_bytes || 0,
+            filename: apkAsset.name,
+          }
+        : null,
+    };
   }
-
-  const extractDigest = (asset, checksumEntry) => {
-    if (checksumEntry?.sha256 && /^[a-f0-9]{64}$/i.test(checksumEntry.sha256)) {
-      return checksumEntry.sha256.toLowerCase();
-    }
-    const raw = asset?.digest || "";
-    const stripped = raw.startsWith("sha256:") ? raw.slice(7) : raw;
-    return /^[a-f0-9]{64}$/i.test(stripped) ? stripped.toLowerCase() : "";
-  };
-
-  const version = String(rel.tag_name || "1.0.0").replace(/^v/i, "");
-  const manifest = {
-    version,
-    released_at: rel.published_at || "",
-    notes: (rel.body || "").trim(),
-    windows: winAsset
-      ? {
-          url: `${origin}/download/windows`,
-          upstream_url: winAsset.browser_download_url,
-          sha256: extractDigest(winAsset, checksums.windows),
-          size_bytes: winAsset.size || checksums.windows?.size_bytes || 0,
-          filename: winAsset.name,
-        }
-      : null,
-    android: apkAsset
-      ? {
-          url: `${origin}/download/android`,
-          upstream_url: apkAsset.browser_download_url,
-          sha256: extractDigest(apkAsset, checksums.android),
-          size_bytes: apkAsset.size || checksums.android?.size_bytes || 0,
-          filename: apkAsset.name,
-        }
-      : null,
-  };
 
   const cacheResp = new Response(JSON.stringify(manifest), {
     headers: {
@@ -1171,7 +1282,7 @@ function renderLandingPage(manifest) {
 }
 
 export default {
-  async fetch(request) {
+  async fetch(request, env) {
     const url = new URL(request.url);
     const method = request.method.toUpperCase();
 
@@ -1191,7 +1302,7 @@ export default {
         });
       }
 
-      const manifest = await fetchUpstreamManifest(url.origin, fresh);
+      const manifest = await fetchUpstreamManifest(url.origin, fresh, env);
 
       if (url.pathname === "/latest.json") {
         return new Response(JSON.stringify(publicManifest(manifest), null, 2), {

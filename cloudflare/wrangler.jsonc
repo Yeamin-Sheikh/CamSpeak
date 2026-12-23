@@ -2,7 +2,7 @@
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "camspeak",
   "main": "worker.js",
-  "compatibility_date": "2026-12-03",
+  "compatibility_date": "2026-12-23",
   "workers_dev": true,
   "observability": {
     "enabled": true,
